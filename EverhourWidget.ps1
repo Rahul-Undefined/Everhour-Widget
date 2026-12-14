@@ -5298,6 +5298,7 @@ function Ensure-Assets([switch]$Force) {
         $Script:AssetsBusy = $false
         $r = $m["assets"]
         if ($r) { Write-Log "Fetched $($r.Data) missing file(s)$(if ($r.Error) { ': ' + $r.Error })" }
+        if ($r -and [int]$r.Data -gt 0) { $Script:FamCache = @{}; Load-Fonts; Apply-Theme }   # fetched fonts show at once
         if ($Script:HubOpen -and $Script:Hub.TourStage -and -not $Script:Hub.TourStage.IsDisposed) { $Script:Hub.TourStage.Invalidate() }
     } })
 }
