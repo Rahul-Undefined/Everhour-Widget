@@ -1,4 +1,4 @@
 {
-  "version": "9.6",
-  "notes": "Voice now works on more PCs: if the classic Windows speech engine is missing (e.g. English-India Windows), the widget uses Windows 10/11's own speech. Clear messages when the microphone is blocked or speech isn't installed; Troubleshoot checks voice too."
+  "version": "9.7",
+  "notes": "Uninstall properly: from Windows Settings > Apps, the widget's Settings > Account, or Uninstall Everhour Widget.bat. Asks first and can keep your settings."
 }

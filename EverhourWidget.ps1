@@ -21,7 +21,9 @@
 
 param(
     [switch]$Install,
-    [switch]$Uninstall,
+    [switch]$Uninstall,        # remove the widget from this PC (asks first)
+    [switch]$Quiet,            # with -Uninstall: no questions (settings removed unless -KeepSettings)
+    [switch]$KeepSettings,
     [switch]$NoAutoInstall,
     [switch]$ShowConsole,
     [switch]$Diagnose,
@@ -37,7 +39,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Security
 
-$Script:Version = "9.6"
+$Script:Version = "9.7"
 
 $ConfigDir    = Join-Path $env:APPDATA "EverhourWidget"
 $ConfigPath   = Join-Path $ConfigDir "config.json"
@@ -309,6 +311,7 @@ $Script:FontNames = @{}     # catalog key -> real family name inside the collect
 $Script:FamCache = @{}
 
 function Load-Fonts {
+    if ($Uninstall) { return }      # the uninstaller must not hold the font files it deletes
     $dir = Join-Path $ScriptDir "assets\fonts"
     if (-not (Test-Path $dir)) { $dir = Join-Path $ScriptDir "fonts" }
     if (-not (Test-Path $dir)) { return }
@@ -317,7 +320,7 @@ function Load-Fonts {
         if (-not $e.File) { continue }
         $reg = Join-Path $dir "$($e.File)-Regular.ttf"
         $bold = Join-Path $dir "$($e.File)-Bold.ttf"
-        if (-not (Test-Path $reg)) { continue }
+        if (-not (Test-Path $reg -ErrorAction SilentlyContinue)) { continue }    # also: a file Windows is still deleting
         try {
             # static instances of variable fonts carry odd names ("Outfit Thin"),
             # so read the real one from the file
@@ -452,20 +455,102 @@ function Test-Autostart {
 # renamed the entry goes stale, so it is rewritten on every start. A git
 # checkout used for development never takes over from the installed copy.
 function Repair-Autostart {
+    Register-AppsEntry
     if (-not (Test-Autostart)) { Write-VbsLauncher | Out-Null; Register-RunCommand; return }
     if ((Test-Path (Join-Path $ScriptDir ".git")) -and (Test-Path (Join-Path $InstallDir "EverhourWidget.ps1")) -and $ScriptDir -ne $InstallDir) { return }
     try { Install-Autostart | Out-Null } catch { }
 }
 
-if ($Install)   { if (Install-Autostart) { Write-Host "Installed." } else { Write-Host "Failed." } ; exit }
-if ($Uninstall) {
-    # everything this widget registers: autostart, the Win+R name and its launchers
-    Remove-Autostart
-    Remove-Item $AppPathKey -Recurse -Force -ErrorAction SilentlyContinue
-    foreach ($f in @($VbsLauncher, $OpenLauncher)) { Remove-Item $f -Force -ErrorAction SilentlyContinue }
-    Write-Host "Autostart and the Win+R 'Everhour' command removed."
-    exit
+# Listed in Windows Settings > Apps (per user, no admin), so it can be
+# removed like any other app. Only the installed copy registers itself.
+$AppsKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\EverhourWidget"
+function Register-AppsEntry {
+    if ($ScriptDir -ne $InstallDir) { return }
+    try {
+        $ps = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+        $kb = 0; try { $kb = [int]((Get-ChildItem $InstallDir -Recurse -File | Measure-Object Length -Sum).Sum / 1KB) } catch { }
+        New-Item $AppsKey -Force | Out-Null
+        $vals = [ordered]@{
+            DisplayName = "Everhour Widget"; DisplayVersion = [string]$Script:Version; Publisher = "Everhour Widget"
+            InstallLocation = $InstallDir; DisplayIcon = "$ps,0"
+            UninstallString = "`"$ps`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -Uninstall"
+        }
+        foreach ($k in $vals.Keys) { Set-ItemProperty $AppsKey -Name $k -Value $vals[$k] }
+        Set-ItemProperty $AppsKey -Name NoModify -Value 1 -Type DWord
+        Set-ItemProperty $AppsKey -Name NoRepair -Value 1 -Type DWord
+        Set-ItemProperty $AppsKey -Name EstimatedSize -Value $kb -Type DWord
+    } catch { Write-Log "Apps list entry not written: $($_.Exception.Message)" }
 }
+
+# -Uninstall: ask, then remove everything this widget put on the PC. The
+# folders go a few seconds later from a hidden cmd, once this process (and
+# the DLLs it has loaded) is gone. A development checkout is never deleted -
+# only the installed copy in %LOCALAPPDATA%\Programs.
+function Invoke-Uninstall {
+    Set-Location $env:TEMP                      # don't hold the folders open
+    $removeSettings = $true
+    if (-not $Quiet) {
+        [System.Windows.Forms.Application]::EnableVisualStyles()
+        $f = New-Object System.Windows.Forms.Form
+        $f.Text = "Uninstall Everhour Widget"; $f.FormBorderStyle = "FixedDialog"; $f.MaximizeBox = $false; $f.MinimizeBox = $false
+        $f.StartPosition = "CenterScreen"; $f.ClientSize = New-Object System.Drawing.Size(420, 196); $f.TopMost = $true
+        $f.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+        $l = New-Object System.Windows.Forms.Label
+        $l.Text = "This removes the Everhour widget from this PC: it stops it, takes it out of Windows start-up and Win+R, and deletes its files.`r`n`r`nYour time in Everhour is not touched."
+        $l.SetBounds(18, 16, 384, 84); $f.Controls.Add($l)
+        $cb = New-Object System.Windows.Forms.CheckBox
+        $cb.Text = "Also delete my settings and saved Everhour token"; $cb.Checked = $true; $cb.SetBounds(18, 104, 384, 24); $f.Controls.Add($cb)
+        $ok = New-Object System.Windows.Forms.Button; $ok.Text = "Uninstall"; $ok.SetBounds(222, 148, 90, 30); $ok.DialogResult = "OK"; $f.Controls.Add($ok)
+        $no = New-Object System.Windows.Forms.Button; $no.Text = "Cancel"; $no.SetBounds(318, 148, 84, 30); $no.DialogResult = "Cancel"; $f.Controls.Add($no)
+        $f.AcceptButton = $ok; $f.CancelButton = $no
+        if ($f.ShowDialog() -ne "OK") { return }
+        $removeSettings = $cb.Checked
+    } else { $removeSettings = -not $KeepSettings }
+
+    # 1. stop every running copy
+    foreach ($p in (Get-WidgetProcesses)) { try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { } }
+    Start-Sleep -Milliseconds 600
+    # 2. everything registered: start-up, sign-in task, Win+R, Apps list, launchers
+    Remove-Autostart
+    foreach ($k in @($AppPathKey, $AppsKey)) { Remove-Item $k -Recurse -Force -ErrorAction SilentlyContinue }
+    foreach ($fl in @($VbsLauncher, $OpenLauncher)) { Remove-Item $fl -Force -ErrorAction SilentlyContinue }
+    Get-ChildItem $env:TEMP -Filter "everhour-widget-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    # 3. folders, after this process exits
+    $dirs = @()
+    if (Test-Path (Join-Path $InstallDir "EverhourWidget.ps1")) { $dirs += $InstallDir }
+    if ($removeSettings -and (Test-Path $ConfigDir)) { $dirs += $ConfigDir }
+    $leftOver = $false
+    if ($dirs.Count) {
+        # Folders go once nothing holds them: tried here for up to ~30 s, then by
+        # a hidden cmd after this process has gone (it holds the voice helper
+        # DLLs). Anything Windows still keeps open - fonts, at times - is
+        # cleared at the next sign-in by a one-time RunOnce entry (no admin).
+        for ($try = 0; $try -lt 15 -and @($dirs | Where-Object { Test-Path $_ }).Count; $try++) {
+            foreach ($d in $dirs) { if ($d -ne $ConfigDir) { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue } }
+            if (@($dirs | Where-Object { $_ -ne $ConfigDir -and (Test-Path $_) }).Count -eq 0) { break }
+            Start-Sleep -Seconds 2
+        }
+        $rd = ($dirs | ForEach-Object { "rd /s /q `"$_`"" }) -join " & "
+        Start-Process cmd.exe -ArgumentList "/c ping -n 4 127.0.0.1 >nul & $rd & ping -n 6 127.0.0.1 >nul & $rd" -WindowStyle Hidden -WorkingDirectory $env:TEMP
+        $leftOver = (Test-Path (Join-Path $InstallDir "assets"))
+        if ($leftOver) {
+            try {
+                $once = "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce"
+                if (-not (Test-Path $once)) { New-Item $once -Force | Out-Null }
+                Set-ItemProperty $once -Name "EverhourWidgetCleanup" -Value ("cmd.exe /c " + $rd)
+            } catch { }
+        }
+    }
+    if (-not $Quiet) {
+        $msg = "Everhour Widget has been removed."
+        if (-not $removeSettings) { $msg += "`r`n`r`nYour settings were kept in $ConfigDir - installing again picks them up." }
+        if ($leftOver) { $msg += "`r`n`r`nA few files Windows still has open are removed automatically when you next sign in." }
+        if ($ScriptDir -ne $InstallDir -and -not (Test-Path (Join-Path $ScriptDir ".git"))) { $msg += "`r`n`r`nYou can also delete the folder you installed from:`r`n$ScriptDir" }
+        [System.Windows.Forms.MessageBox]::Show($msg, "Everhour Widget") | Out-Null
+    }
+}
+
+if ($Install)   { if (Install-Autostart) { Write-Host "Installed." } else { Write-Host "Failed." } ; exit }
 
 # Find running widgets. Must exclude THIS process: our own command line
 # contains "EverhourWidget.ps1", so a naive match counts itself.
@@ -476,6 +561,9 @@ function Get-WidgetProcesses {
     } catch { return @() }
 }
 
+# (here, not earlier: Invoke-Uninstall needs Get-WidgetProcesses defined)
+if ($Uninstall) { Invoke-Uninstall; exit }
+
 # ===========================================================================
 #  SHARE FOLDER + SETUP
 #  -BuildShare writes .\Share\Everhour Widget (and a zip) to hand to anyone.
@@ -484,7 +572,7 @@ function Get-WidgetProcesses {
 #  so it keeps working even if the shared folder is deleted.
 # ===========================================================================
 $Script:AppFiles = @("EverhourWidget.ps1", "Start Everhour Widget.vbs", "Install Everhour Widget.vbs", "Stop Widget.bat",
-                     "Test Autostart Now.bat", "Troubleshoot.bat", "READ ME FIRST.txt")
+                     "Test Autostart Now.bat", "Troubleshoot.bat", "Uninstall Everhour Widget.bat", "READ ME FIRST.txt")
 
 # Fonts live in assets\fonts. (Up to v8.0 they were in .\fonts; older
 # updaters copy that folder over fonts the running widget has locked, and
@@ -570,6 +658,8 @@ and send the troubleshoot-log.txt it creates.
 }
 
 if ($Setup) {
+    # installing again cancels a pending uninstall clean-up at next sign-in
+    Remove-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "EverhourWidgetCleanup" -ErrorAction SilentlyContinue
     try {
         if ($ScriptDir -ne $InstallDir) {
             foreach ($p in (Get-WidgetProcesses)) { try { Stop-Process -Id $p.ProcessId -Force } catch { } }
@@ -4969,7 +5059,8 @@ $Script:TourScenes = @(
 foreach ($sc in $Script:TourScenes) { $sc.Ms = [Math]::Max(5200, [Math]::Min(9500, 3200 + $sc.d.Length * 38)) }
 
 # Every file the widget needs besides the script; missing ones are fetched.
-$Script:AssetFiles = @("assets/guide.html") + @($Script:TourScenes | Where-Object { $_.img } | ForEach-Object { "assets/tour/$($_.img).png" } | Select-Object -Unique)
+$Script:AssetFiles = @("assets/guide.html") + @($Script:TourScenes | Where-Object { $_.img } | ForEach-Object { "assets/tour/$($_.img).png" } | Select-Object -Unique) +
+    @($Script:FontCatalog.Values | Where-Object { $_.File } | ForEach-Object { "assets/fonts/$($_.File)-Regular.ttf"; "assets/fonts/$($_.File)-Bold.ttf" })
 
 $Script:TourImages = @{}
 function Get-TourImage([string]$name) {
@@ -5230,7 +5321,13 @@ function Build-Page-account($p) {
         [void](Add-HubCtrl $p (New-ActionRow "Install the update now" { $Script:Hub.After = { Install-Update }; $Script:Hub.Form.Close() } 24 $y)); $y += 52
     }
     [void](Add-HubCtrl $p (New-ActionRow "Check for updates" { $Script:Hub.UpdLabel.Text = "Checking..."; Check-Update -Manual } 24 $y)); $y += 52
-    [void](Add-HubCtrl $p (New-HubToggle "Install updates automatically" "AutoUpdate" 24 $y)); $y += 44
+    [void](Add-HubCtrl $p (New-HubToggle "Install updates automatically" "AutoUpdate" 24 $y)); $y += 54
+    [void](Add-HubCtrl $p (New-Caps "Remove" 24 $y)); $y += 22
+    [void](Add-HubCtrl $p (New-ActionRow "Uninstall the widget..." {
+        # a separate process asks first, then closes this one and cleans up
+        $target = if (Test-Path (Join-Path $InstallDir "EverhourWidget.ps1")) { Join-Path $InstallDir "EverhourWidget.ps1" } else { $ScriptPath }
+        Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$target`" -Uninstall" -WindowStyle Hidden
+    } 24 $y)); $y += 52
     $sp = New-PaintPanel 0 $y 1 1; [void](Add-HubCtrl $p $sp)
     return "Account"
 }

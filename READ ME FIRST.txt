@@ -1,4 +1,4 @@
-EVERHOUR DESKTOP WIDGET  (v9.6)
+EVERHOUR DESKTOP WIDGET  (v9.7)
 ===============================
 
 Shows the Everhour task you are tracking, live, on your desktop.
@@ -142,6 +142,13 @@ TURNING IT OFF
 --------------
   Just for now          right-click the widget -> Exit (or Stop Widget.bat)
   Stop it starting up   Settings -> Widget -> turn off "Start with Windows"
+  Remove it completely  any one of:
+                          - Windows Settings > Apps > Installed apps >
+                            Everhour Widget > Uninstall
+                          - Settings (in the widget) > Account > Uninstall the widget
+                          - double-click  Uninstall Everhour Widget.bat
+                        It asks first; tick the box to also delete your settings
+                        and saved token. Your time in Everhour is not touched.
 
 
 FAVOURITES, FOCUS AND MORE  (right-click the widget)

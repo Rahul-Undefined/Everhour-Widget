@@ -104,6 +104,10 @@ Right-click → **Settings**. A compact list: look (theme, shape, font, text siz
 
 It installs to `%LOCALAPPDATA%\Programs\EverhourWidget` for your Windows user, starts automatically at login (from the Run list and a sign-in task, so one blocked entry doesn't stop it), adds `Everhour` to Win+R, and keeps working if you delete the download. To run it in place instead, use **`Start Everhour Widget.vbs`**.
 
+### Uninstall
+
+Windows **Settings → Apps → Installed apps → Everhour Widget → Uninstall**, or in the widget **Settings → Account → Uninstall the widget**, or double-click **`Uninstall Everhour Widget.bat`**. It asks first, then stops the widget, removes it from start-up, Win+R and the Apps list, and deletes its folder; tick the box to also delete your settings and saved token. No admin rights needed, and your time in Everhour is not touched. (For scripts: `EverhourWidget.ps1 -Uninstall -Quiet [-KeepSettings]`.)
+
 ### Share it with someone
 
 Run **`Build Share Folder.bat`**. It creates `Share\Everhour Widget` and `Share\Everhour Widget.zip` — send either. Your token is never included.
@@ -137,6 +141,7 @@ Run **`Build Share Folder.bat`**. It creates `Share\Everhour Widget` and `Share\
 | `Stop Widget.bat` | Closes it for this session |
 | `Test Autostart Now.bat` | Proves it will start at login — no reboot needed |
 | `Troubleshoot.bat` | Checks the PC, autostart and your token; writes `troubleshoot-log.txt` |
+| `Uninstall Everhour Widget.bat` | Removes the widget from this PC (asks first; can keep your settings) |
 | `assets/fonts/` | Open-source fonts (SIL OFL 1.1), loaded privately |
 
 Settings and the encrypted token live in `%APPDATA%\EverhourWidget\config.json`; errors go to `error.log` in the same folder.
