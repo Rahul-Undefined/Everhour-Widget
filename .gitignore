@@ -1,4 +1,6 @@
 troubleshoot-log.txt
 preview/
 Share/
+tmp/
+team-settings.json
 *.tmp

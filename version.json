@@ -1,4 +1,4 @@
 {
-  "version": "9.7",
-  "notes": "Uninstall properly: from Windows Settings > Apps, the widget's Settings > Account, or Uninstall Everhour Widget.bat. Asks first and can keep your settings."
+    "version":  "9.8",
+    "notes":  "Safer updates, signed and checked. Break on screen lock is more reliable. Voice is gone."
 }

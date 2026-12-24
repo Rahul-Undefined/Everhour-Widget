@@ -1,5 +1,5 @@
 ﻿<#
-    EverhourWidget.ps1  -  v8.6
+    EverhourWidget.ps1
     =========================
     A customisable desktop widget showing your live Everhour timer.
 
@@ -32,14 +32,17 @@ param(
     [switch]$Setup,            # copy this folder to %LOCALAPPDATA% and start it from there
     [switch]$AtLogon,          # started at sign-in: if already running, stay quiet
     [switch]$BuildShare,       # make the "Share" folder + zip for other laptops
-    [string]$RenderPreview     # folder: draws sample widget images there and exits
+    [switch]$BuildTeam,        # the same, after asking for the team's own settings
+    [string]$WatchUpdate,      # run from the kept previous copy: undo an update that won't start
+    [string]$RenderPreview,    # folder: draws sample widget images there and exits
+    [string]$PreviewSet = "all" # which: all, widget, pages, team, bench
 )
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Security
 
-$Script:Version = "9.7"
+$Script:Version = "9.8"
 
 $ConfigDir    = Join-Path $env:APPDATA "EverhourWidget"
 $ConfigPath   = Join-Path $ConfigDir "config.json"
@@ -49,6 +52,9 @@ $ScriptDir    = Split-Path $ScriptPath
 $StartupDir   = [Environment]::GetFolderPath("Startup")
 $ShortcutPath = Join-Path $StartupDir "EverhourWidget.lnk"
 $InstallDir   = Join-Path $env:LOCALAPPDATA "Programs\EverhourWidget"
+$PreviousDir  = "$InstallDir.previous"                       # the version before the last update
+$StartedPath  = Join-Path $ConfigDir "started.json"          # written once a version runs well
+$SkipPath     = Join-Path $ConfigDir "skip-version.txt"      # an update that had to be undone
 $ApiBase      = "https://api.everhour.com"
 
 function Write-Log([string]$msg) {
@@ -94,6 +100,25 @@ public static class EhWin {
         GetClassName(f, sb, 64);
         string c = sb.ToString();
         return c == "WorkerW" || c == "Progman";
+    }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(PT p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint f);
+    // Is any part of the window on show, or is it buried under other windows?
+    public static bool OnShow(IntPtr hwnd, int x, int y, int w, int h) {
+        for (int i = 0; i < 5; i++) for (int j = 0; j < 5; j++) {
+            PT p; p.x = x + w * (2 * i + 1) / 10; p.y = y + h * (2 * j + 1) / 10;
+            IntPtr t = WindowFromPoint(p);
+            if (t != IntPtr.Zero && (t == hwnd || GetAncestor(t, 2) == hwnd)) { return true; }
+        }
+        return false;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct LII { public uint cb, time; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LII l);
+    // Seconds since the keyboard or mouse was last used.
+    public static double IdleSeconds() {
+        LII l = new LII(); l.cb = 8;
+        if (!GetLastInputInfo(ref l)) { return 0; }
+        return unchecked((uint)Environment.TickCount - l.time) / 1000.0;
     }
     // Lift above (or drop back from) the topmost band without taking focus.
     public static void SetTopmost(IntPtr h, bool on) {
@@ -164,20 +189,39 @@ public static class EhWin {
 }
 
 // Screen lock / unlock (Win+L, idle lock, sleep). Windows tells us through
-// SystemEvents; the widget's clock reads the counters once a second.
+// SystemEvents; the widget's clock reads this once a second. Seq goes up with
+// every change, so a lock and unlock between two looks isn't missed.
 public static class EhLock {
-    static int lockSeq, unlockSeq;
-    static bool started;
-    public static int LockSeq { get { return lockSeq; } }
-    public static int UnlockSeq { get { return unlockSeq; } }
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode)] static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int what, out IntPtr buf, out int bytes);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
+    static readonly object gate = new object();
+    static int seq;
+    static bool started, locked;
+    static DateTime lockedAt = DateTime.Now, unlockedAt = DateTime.Now;
+    public static int Seq { get { lock (gate) { return seq; } } }
+    public static bool Locked { get { lock (gate) { return locked; } } }
+    public static DateTime LockedAt { get { lock (gate) { return lockedAt; } } }
+    public static DateTime UnlockedAt { get { lock (gate) { return unlockedAt; } } }
     public static void Start() {
         if (started) { return; }
         started = true;
         Microsoft.Win32.SystemEvents.SessionSwitch += OnSwitch;
+        bool now = LockedNow();
+        lock (gate) { if (seq == 0) { locked = now; } }
+    }
+    // WTSSessionInfoEx (25): flags 0 = locked, 1 = unlocked
+    static bool LockedNow() {
+        IntPtr p = IntPtr.Zero; int n;
+        try {
+            if (!WTSQuerySessionInformationW(IntPtr.Zero, -1, 25, out p, out n) || n < 20) { return false; }
+            return Marshal.ReadInt32(p, 0) == 1 && Marshal.ReadInt32(p, 16) == 0;
+        } catch { return false; } finally { if (p != IntPtr.Zero) { WTSFreeMemory(p); } }
     }
     static void OnSwitch(object s, Microsoft.Win32.SessionSwitchEventArgs e) {
-        if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock) { System.Threading.Interlocked.Increment(ref lockSeq); }
-        else if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) { System.Threading.Interlocked.Increment(ref unlockSeq); }
+        lock (gate) {
+            if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock) { if (!locked) { lockedAt = DateTime.Now; } locked = true; seq++; }
+            else if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) { locked = false; unlockedAt = DateTime.Now; seq++; }
+        }
     }
 }
 
@@ -244,6 +288,8 @@ function Import-Native {
                 Remove-Item -Force -ErrorAction SilentlyContinue
         }
         if (-not ("EhWin" -as [type])) { Add-Type -Path $dll -ErrorAction Stop }
+        # helpers of the voice feature that v9.3 - v9.7 had
+        Get-ChildItem $ConfigDir -Filter "EhVoice*.dll" | Remove-Item -Force -ErrorAction SilentlyContinue
         return $true
     } catch {
         Write-Log "Cached helpers unavailable ($($_.Exception.Message)); compiling in memory"
@@ -258,6 +304,7 @@ function Import-Native {
 $Script:HasWinApi = Import-Native
 
 $Script:ConsoleMode = ($ShowConsole -or $Diagnose -or $TestAutostart -or $StopOthers -or $BuildShare -or $RenderPreview)
+$Script:SideJob = ($Diagnose -or $TestAutostart -or $StopOthers -or $BuildShare -or $BuildTeam -or $RenderPreview)   # not the widget itself: leaves settings alone
 if ($Script:HasWinApi) {
     try { [EhWin]::SetProcessDPIAware() | Out-Null } catch { }
     if (-not $Script:ConsoleMode) {
@@ -311,7 +358,7 @@ $Script:FontNames = @{}     # catalog key -> real family name inside the collect
 $Script:FamCache = @{}
 
 function Load-Fonts {
-    if ($Uninstall) { return }      # the uninstaller must not hold the font files it deletes
+    if ($Uninstall -or $WatchUpdate) { return }      # these two must not hold the font files they replace
     $dir = Join-Path $ScriptDir "assets\fonts"
     if (-not (Test-Path $dir)) { $dir = Join-Path $ScriptDir "fonts" }
     if (-not (Test-Path $dir)) { return }
@@ -369,45 +416,46 @@ function Get-AvailableFonts {
 Load-Fonts
 
 # ===========================================================================
-#  AUTOSTART  (launched through wscript + a headless console host, so no
-#  console window ever appears - not even a flash at login)
+#  AUTOSTART  (through a headless console host, so no console window ever
+#  appears - not even a flash at login. Up to v9.7 this went through small
+#  .vbs files; Windows switches VBScript off by default from 2027.)
 # ===========================================================================
-$VbsLauncher = Join-Path $ConfigDir "launch.vbs"
+$PsExe       = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+$ConhostExe  = Join-Path $env:WINDIR "System32\conhost.exe"
+$OpenLink    = Join-Path $ConfigDir "Everhour.lnk"           # what Win+R "Everhour" opens
+$RunKey      = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$AppPathKey  = "HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\Everhour.exe"
+$AutoName    = "EverhourWidget"
 
-function Get-LauncherVbs([string]$psPath, [string]$extraArgs = "") {
-    return @"
-' Launches the Everhour widget with no console window at all.
-Set sh = CreateObject("WScript.Shell")
-Set fso = CreateObject("Scripting.FileSystemObject")
-cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$psPath"" $extraArgs"
-' conhost --headless creates no window, even when Windows Terminal is the default terminal
-If fso.FileExists(sh.ExpandEnvironmentStrings("%WINDIR%") & "\System32\conhost.exe") Then cmd = "conhost.exe --headless " & cmd
-sh.Run cmd, 0, False
-"@
+# The arguments that make conhost.exe run a script with no window at all.
+function Get-LaunchArgs([string]$psPath, [string]$extraArgs = "", [string]$ps = $PsExe) {
+    if ($ps -match ' ') { $ps = "`"$ps`"" }
+    return ("--headless $ps -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$psPath`" $extraArgs").TrimEnd()
 }
-
-# launch.vbs   - used at sign-in (passes -AtLogon, so a duplicate start stays quiet)
-# everhour.vbs - used by Win+R "Everhour" (brings a running widget to the front)
-$OpenLauncher = Join-Path $ConfigDir "everhour.vbs"
-$RunKey       = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-$AppPathKey   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\Everhour.exe"
-$AutoName     = "EverhourWidget"
-
-function Write-VbsLauncher {
-    try {
-        if (-not (Test-Path $ConfigDir)) { New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null }
-        (Get-LauncherVbs $ScriptPath "-AtLogon") | Set-Content -Path $VbsLauncher -Encoding ASCII
-        (Get-LauncherVbs $ScriptPath) | Set-Content -Path $OpenLauncher -Encoding ASCII
-        return $true
-    } catch { Write-Log "VBS launcher write failed: $($_.Exception.Message)"; return $false }
+function Start-Hidden([string]$psPath, [string]$extraArgs = "") {
+    Start-Process -FilePath $ConhostExe -ArgumentList (Get-LaunchArgs $psPath $extraArgs) -WorkingDirectory $env:USERPROFILE
 }
 
 # Win+R -> "Everhour" starts the widget (or shows it if it's running).
 function Register-RunCommand {
     try {
+        if (-not (Test-Path $ConfigDir)) { New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null }
+        $sh = New-Object -ComObject WScript.Shell
+        $l = $sh.CreateShortcut($OpenLink)
+        $l.TargetPath = $ConhostExe; $l.Arguments = (Get-LaunchArgs $ScriptPath)
+        $l.WorkingDirectory = $env:USERPROFILE; $l.WindowStyle = 7; $l.Description = "Everhour widget"
+        $l.Save()
         New-Item $AppPathKey -Force | Out-Null
-        Set-ItemProperty $AppPathKey -Name "(default)" -Value $OpenLauncher
+        Set-ItemProperty $AppPathKey -Name "(default)" -Value $OpenLink
     } catch { Write-Log "Win+R command not registered: $($_.Exception.Message)" }
+}
+
+# Launchers of v5 - v9.7.
+function Remove-OldLaunchers {
+    foreach ($f in @((Join-Path $ConfigDir "launch.vbs"), (Join-Path $ConfigDir "everhour.vbs"), $ShortcutPath)) { Remove-Item $f -Force -ErrorAction SilentlyContinue }
+    if ($ScriptDir -eq $InstallDir) {
+        foreach ($f in @("Start Everhour Widget.vbs", "Install Everhour Widget.vbs")) { Remove-Item (Join-Path $InstallDir $f) -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 # Start at sign-in two ways: a logon task in Task Scheduler (runs right away)
@@ -416,24 +464,26 @@ function Register-RunCommand {
 # and on some PCs never ran, so it is removed.
 function Install-Autostart {
     try {
-        Write-VbsLauncher | Out-Null
-        $wscript = Join-Path $env:WINDIR "System32\wscript.exe"
-        $cmd = "`"$wscript`" `"$VbsLauncher`""
+        $la = Get-LaunchArgs $ScriptPath "-AtLogon"
+        $cmd = "`"$ConhostExe`" $la"
+        # Windows ignores Run entries over 260 characters; a long profile path
+        # gets the short program name instead
+        if ($cmd.Length -gt 255) { $cmd = "`"$ConhostExe`" " + (Get-LaunchArgs $ScriptPath "-AtLogon" "powershell.exe") }
         if (-not (Test-Path $RunKey)) { New-Item $RunKey -Force | Out-Null }
         Set-ItemProperty $RunKey -Name $AutoName -Value $cmd
         try {
             $existing = Get-ScheduledTask -TaskName $AutoName -ErrorAction SilentlyContinue
-            if (-not $existing -or $existing.Actions[0].Arguments -ne "`"$VbsLauncher`"") {
+            if (-not $existing -or $existing.Actions[0].Arguments -ne $la -or $existing.Actions[0].Execute -ne $ConhostExe) {
                 $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-                $a = New-ScheduledTaskAction -Execute $wscript -Argument "`"$VbsLauncher`""
+                $a = New-ScheduledTaskAction -Execute $ConhostExe -Argument $la
                 $tr = New-ScheduledTaskTrigger -AtLogOn -User $me
                 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
                 $pr = New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited
                 Register-ScheduledTask -TaskName $AutoName -Description "Starts the Everhour widget when you sign in" -Action $a -Trigger $tr -Settings $set -Principal $pr -Force | Out-Null
             }
         } catch { Write-Log "Logon task not created ($($_.Exception.Message)); the Run key still starts the widget" }
-        if (Test-Path $ShortcutPath) { Remove-Item $ShortcutPath -Force -ErrorAction SilentlyContinue }
         Register-RunCommand
+        Remove-OldLaunchers
         return $true
     } catch {
         Write-Log "Autostart install failed: $($_.Exception.Message)"
@@ -455,8 +505,7 @@ function Test-Autostart {
 # renamed the entry goes stale, so it is rewritten on every start. A git
 # checkout used for development never takes over from the installed copy.
 function Repair-Autostart {
-    Register-AppsEntry
-    if (-not (Test-Autostart)) { Write-VbsLauncher | Out-Null; Register-RunCommand; return }
+    if (-not (Test-Autostart)) { Register-RunCommand; Remove-OldLaunchers; return }
     if ((Test-Path (Join-Path $ScriptDir ".git")) -and (Test-Path (Join-Path $InstallDir "EverhourWidget.ps1")) -and $ScriptDir -ne $InstallDir) { return }
     try { Install-Autostart | Out-Null } catch { }
 }
@@ -513,17 +562,19 @@ function Invoke-Uninstall {
     # 2. everything registered: start-up, sign-in task, Win+R, Apps list, launchers
     Remove-Autostart
     foreach ($k in @($AppPathKey, $AppsKey)) { Remove-Item $k -Recurse -Force -ErrorAction SilentlyContinue }
-    foreach ($fl in @($VbsLauncher, $OpenLauncher)) { Remove-Item $fl -Force -ErrorAction SilentlyContinue }
+    Remove-Item $OpenLink -Force -ErrorAction SilentlyContinue
+    Remove-OldLaunchers
     Get-ChildItem $env:TEMP -Filter "everhour-widget-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     # 3. folders, after this process exits
     $dirs = @()
     if (Test-Path (Join-Path $InstallDir "EverhourWidget.ps1")) { $dirs += $InstallDir }
+    if (Test-Path $PreviousDir) { $dirs += $PreviousDir }
     if ($removeSettings -and (Test-Path $ConfigDir)) { $dirs += $ConfigDir }
     $leftOver = $false
     if ($dirs.Count) {
         # Folders go once nothing holds them: tried here for up to ~30 s, then by
-        # a hidden cmd after this process has gone (it holds the voice helper
-        # DLLs). Anything Windows still keeps open - fonts, at times - is
+        # a hidden cmd after this process has gone (it holds its helper
+        # DLL). Anything Windows still keeps open - fonts, at times - is
         # cleared at the next sign-in by a one-time RunOnce entry (no admin).
         for ($try = 0; $try -lt 15 -and @($dirs | Where-Object { Test-Path $_ }).Count; $try++) {
             foreach ($d in $dirs) { if ($d -ne $ConfigDir) { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue } }
@@ -557,7 +608,8 @@ if ($Install)   { if (Install-Autostart) { Write-Host "Installed." } else { Writ
 function Get-WidgetProcesses {
     try {
         return @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" |
-            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*EverhourWidget.ps1*' -and $_.CommandLine -notlike '*-Setup*' })
+            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*EverhourWidget.ps1*' -and $_.CommandLine -notlike '*-Setup*' -and
+                           $_.CommandLine -notlike '*-WatchUpdate*' -and $_.CommandLine -notlike '*-BuildTeam*' })
     } catch { return @() }
 }
 
@@ -567,12 +619,13 @@ if ($Uninstall) { Invoke-Uninstall; exit }
 # ===========================================================================
 #  SHARE FOLDER + SETUP
 #  -BuildShare writes .\Share\Everhour Widget (and a zip) to hand to anyone.
-#  On their laptop, "Install Everhour Widget.vbs" runs -Setup, which copies
+#  On their laptop, "Install Everhour Widget.cmd" runs -Setup, which copies
 #  the widget to %LOCALAPPDATA%\Programs\EverhourWidget and starts it there,
 #  so it keeps working even if the shared folder is deleted.
 # ===========================================================================
-$Script:AppFiles = @("EverhourWidget.ps1", "Start Everhour Widget.vbs", "Install Everhour Widget.vbs", "Stop Widget.bat",
+$Script:AppFiles = @("EverhourWidget.ps1", "Install Everhour Widget.cmd", "Start Everhour Widget.cmd", "Stop Widget.bat",
                      "Test Autostart Now.bat", "Troubleshoot.bat", "Uninstall Everhour Widget.bat", "READ ME FIRST.txt")
+$Script:TeamFile = "team-settings.json"      # a team's own defaults; never part of an update
 
 # Fonts live in assets\fonts. (Up to v8.0 they were in .\fonts; older
 # updaters copy that folder over fonts the running widget has locked, and
@@ -625,35 +678,68 @@ function Copy-AppFiles([string]$from, [string]$to) {
     return $ok
 }
 
-if ($BuildShare) {
+# Share\Everhour Widget (and a zip): everything another laptop needs. With
+# team settings, new people get those answers filled in and are asked only
+# for their own API token - which is never part of the package.
+function New-SharePackage([string]$TeamJson = "", [string]$TeamName = "") {
     $shareRoot = Join-Path $ScriptDir "Share"
     $out = Join-Path $shareRoot "Everhour Widget"
     if (Test-Path $out) { Remove-Item $out -Recurse -Force }
     [void](Copy-AppFiles $ScriptDir $out)
+    if ($TeamJson) { [IO.File]::WriteAllText((Join-Path $out $Script:TeamFile), $TeamJson, (New-Object Text.UTF8Encoding($false))) }
+    $head = "EVERHOUR WIDGET$(if ($TeamName) { " FOR $($TeamName.ToUpper())" }) - HOW TO INSTALL"
+    $step3 = if ($TeamJson) { "3. A short guide shows you where to copy your own Everhour API token. Paste`r`n   it and press Connect - work hours, breaks and the rest are already set." }
+             else { "3. A short guide shows you where to copy your Everhour API token. Paste it,`r`n   pick a look, done." }
     @"
-EVERHOUR WIDGET - HOW TO INSTALL
-================================
+$head
+$("=" * $head.Length)
 
-1. Copy this whole folder to the laptop (or unzip "Everhour Widget.zip").
-2. Double-click:  Install Everhour Widget.vbs
-   (If Windows asks "Do you want to open this file?", click Open.)
-3. A short guide shows you where to copy your Everhour API token. Paste it,
-   pick a look, done.
+1. Unzip "Everhour Widget.zip" (right-click it, Extract All).
+2. Double-click:  Install Everhour Widget.cmd
+   (If Windows asks whether to run it, choose Run, or More info > Run anyway.)
+$step3
 
-The widget installs itself for this Windows user only (no admin rights),
-starts automatically at every login, and keeps working even if you delete
-this folder afterwards.
+The widget installs for this Windows user only (no admin rights), starts by
+itself at every sign-in, and keeps working if you delete this folder.
 
-Need help? Run Troubleshoot.bat inside
-    %LOCALAPPDATA%\Programs\EverhourWidget
-and send the troubleshoot-log.txt it creates.
+To remove it: Windows Settings > Apps > Everhour Widget > Uninstall.
+
+Need help? Run Troubleshoot.bat in this folder and send the
+troubleshoot-log.txt it creates (your token is never in it).
 "@ | Set-Content (Join-Path $out "HOW TO INSTALL.txt") -Encoding UTF8
     $zip = Join-Path $shareRoot "Everhour Widget.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
     Compress-Archive -Path $out -DestinationPath $zip
-    Write-Host "Share folder ready:"
-    Write-Host "  $out"
+    return $zip
+}
+
+if ($BuildShare) {
+    $tj = Join-Path $ScriptDir $Script:TeamFile
+    $json = ""; $tn = ""
+    if (Test-Path $tj) { $json = [IO.File]::ReadAllText($tj); try { $tn = [string]($json | ConvertFrom-Json).Team } catch { } }
+    $zip = New-SharePackage $json $tn
+    Write-Host "Share package ready$(if ($tn) { " for $tn" }):"
     Write-Host "  $zip"
+    exit
+}
+
+# -WatchUpdate <version>: started from the kept previous copy right after an
+# update. If the new version doesn't report that it runs well within 90 s,
+# put the previous one back and leave that version alone from then on.
+if ($WatchUpdate) {
+    $good = $false
+    for ($i = 0; $i -lt 90 -and -not $good; $i++) {      # counted, not timed: sleep mode doesn't use it up
+        Start-Sleep -Seconds 1
+        try { $good = ([string](Get-Content $StartedPath -Raw -ErrorAction Stop | ConvertFrom-Json).version -eq $WatchUpdate) } catch { }
+    }
+    if (-not $good) {
+        Write-Log "Version $WatchUpdate did not start properly; going back to $($Script:Version)"
+        foreach ($p in (Get-WidgetProcesses)) { try { Stop-Process -Id $p.ProcessId -Force } catch { } }
+        Start-Sleep -Seconds 1
+        [void](Copy-AppFiles $ScriptDir $InstallDir)
+        try { Set-Content -Path $SkipPath -Value $WatchUpdate -Encoding ASCII } catch { }
+        Start-Hidden (Join-Path $InstallDir "EverhourWidget.ps1")
+    }
     exit
 }
 
@@ -664,14 +750,13 @@ if ($Setup) {
         if ($ScriptDir -ne $InstallDir) {
             foreach ($p in (Get-WidgetProcesses)) { try { Stop-Process -Id $p.ProcessId -Force } catch { } }
             Start-Sleep -Milliseconds 800
-            [void](Copy-AppFiles $ScriptDir $InstallDir)
+            if (-not (Copy-AppFiles $ScriptDir $InstallDir)) { throw "The widget file couldn't be written to $InstallDir." }
+            $tf = Join-Path $ScriptDir $Script:TeamFile
+            if (Test-Path $tf) { Copy-Item $tf (Join-Path $InstallDir $Script:TeamFile) -Force }
             # files copied from a download or zip carry "blocked" marks; clear them
             Get-ChildItem $InstallDir -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
         }
-        $target = Join-Path $InstallDir "EverhourWidget.ps1"
-        $tmpVbs = Join-Path $env:TEMP ("everhour-widget-start-" + [guid]::NewGuid().ToString("N") + ".vbs")
-        (Get-LauncherVbs $target) | Set-Content -Path $tmpVbs -Encoding ASCII
-        Start-Process wscript.exe -ArgumentList "`"$tmpVbs`""
+        Start-Hidden (Join-Path $InstallDir "EverhourWidget.ps1")
     } catch {
         Write-Log "Setup failed: $($_.Exception.Message)"
         [System.Windows.Forms.MessageBox]::Show("Setup could not copy the widget:`r`n$($_.Exception.Message)", "Everhour Widget") | Out-Null
@@ -742,10 +827,10 @@ $Script:Defaults = [ordered]@{
     ClockInOut          = $true   # Everhour timecards: clock in / out from the widget
     StayOnDesktop       = $true   # still showing after Win+D / Show desktop
     BreakOnLock         = $true   # screen locked while working: break task, back on unlock
-    VoiceEnabled        = $true   # mic on the widget + shortcut: spoken commands
-    VoiceHotkey         = "Ctrl+Alt+V"
-    VoiceEngine         = "auto"  # auto, sapi (classic) or winrt (Windows 10/11 speech)
-    # ...except work that goes on with the laptop locked or shut
+    LockBreakState      = $null   # the task to go back to, if the PC restarts during a lock break
+    TeamRev             = ""      # which team-settings.json was last taken in...
+    TeamValues          = $null   # ...and what it said, to tell your own changes from the team's
+    # work that goes on with the laptop locked or shut: no break for these
     LockKeepWords       = "meeting, call, sync, standup, stand-up, scrum, huddle, interview, training, workshop, webinar, presentation, demo, discussion, 1:1, one-on-one, client visit, site visit, offline"
 }
 
@@ -758,19 +843,65 @@ $Script:Themes = [ordered]@{
     "Light"    = @{ BackColor = "#F7F7FA"; TaskColor = "#3F3F46"; TimeColor = "#111114"; AccentColor = "#16A34A"; IdleColor = "#A1A1AA"; ErrorColor = "#DC2626" }
 }
 
+# ---- team settings: a team-settings.json next to the widget (made with "Make
+#      Team Package") carries a company's own defaults. A first run starts from
+#      them; later they only replace values you never changed yourself. ----
+$Script:TeamKeys = @("BreakKeywords", "LockKeepWords", "BreakLimitMinutes", "DailyTargetHours", "WorkStart", "WorkEnd", "WorkDays",
+                     "IdleNudge", "IdleNudgeMinutes", "BreakOnLock", "ClockInOut", "HideFromCapture", "AutoUpdate", "RedWhenStopped",
+                     "ConfirmSwitch", "Sounds", "Shape", "TextSize", "FontFamily")
+$Script:Team = $null
+function Read-Team {
+    $f = Join-Path $ScriptDir $Script:TeamFile
+    if ($RenderPreview -or -not (Test-Path $f)) { return $null }
+    try {
+        $j = [IO.File]::ReadAllText($f) | ConvertFrom-Json
+        $vals = [ordered]@{}
+        foreach ($k in $Script:TeamKeys) {
+            $pr = $j.Settings.PSObject.Properties[$k]
+            if (-not $pr -or $null -eq $pr.Value) { continue }
+            $def = $Script:Defaults[$k]
+            # only the kind of value the setting holds, and nothing outlandish
+            if ($def -is [bool]) { if ($pr.Value -is [bool]) { $vals[$k] = $pr.Value } }
+            elseif ($def -is [string]) { $t = [string]$pr.Value; if ($t.Length -le 400) { $vals[$k] = $t } }
+            else { $n = 0.0; if ([double]::TryParse([string]$pr.Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { $vals[$k] = $n } }
+        }
+        $th = [string]$j.Settings.Theme
+        if ($th -and $Script:Themes.Contains($th)) { foreach ($k in $Script:Themes[$th].Keys) { $vals[$k] = $Script:Themes[$th][$k] } }
+        $name = ([string]$j.Team).Trim(); if ($name.Length -gt 40) { $name = $name.Substring(0, 40) }
+        return @{ Name = $name; Rev = [string]$j.Rev; AskLook = ($j.AskLook -eq $true); Values = $vals }
+    } catch { Write-Log "Team settings not read: $($_.Exception.Message)"; return $null }
+}
+function Merge-Team($cfg, $team, [bool]$fresh) {
+    if (-not $fresh -and [string]$cfg.TeamRev -eq $team.Rev) { return }
+    foreach ($k in $team.Values.Keys) {
+        $cur = [string]$cfg[$k]
+        $was = $null; if ($cfg.TeamValues) { $was = $cfg.TeamValues.PSObject.Properties[$k] }
+        if ($fresh -or $cur -eq [string]$Script:Defaults[$k] -or ($was -and $cur -eq [string]$was.Value)) { $cfg[$k] = $team.Values[$k] }
+    }
+    $cfg.TeamRev = $team.Rev
+    $cfg.TeamValues = [pscustomobject]$team.Values
+}
+
 function Read-Config {
     $cfg = [ordered]@{}
     foreach ($k in $Script:Defaults.Keys) { $cfg[$k] = $Script:Defaults[$k] }
     $ver = 7
-    if (Test-Path $ConfigPath) {
+    # the settings file, or yesterday's copy if a power cut left it unreadable
+    $saved = $null
+    foreach ($f in @($ConfigPath, "$ConfigPath.bak")) {
+        if ($saved -or -not (Test-Path $f)) { continue }
         try {
-            $saved = Get-Content $ConfigPath -Raw | ConvertFrom-Json
-            foreach ($k in $Script:Defaults.Keys) {
-                if ($null -ne $saved.PSObject.Properties[$k]) { $cfg[$k] = $saved.$k }
-            }
-            $ver = 3
-            if ($null -ne $saved.PSObject.Properties["ConfigVersion"]) { $ver = [int]$saved.ConfigVersion }
-        } catch { Write-Log "Config read failed: $($_.Exception.Message)" }
+            $saved = Get-Content $f -Raw | ConvertFrom-Json
+            if ($saved -isnot [pscustomobject]) { $saved = $null; throw "not a settings file" }
+            if ($f -ne $ConfigPath) { Write-Log "Settings restored from the backup copy" }
+        } catch { Write-Log "Config read failed ($(Split-Path $f -Leaf)): $($_.Exception.Message)" }
+    }
+    if ($saved) {
+        foreach ($k in $Script:Defaults.Keys) {
+            if ($null -ne $saved.PSObject.Properties[$k]) { $cfg[$k] = $saved.$k }
+        }
+        $ver = 3
+        if ($null -ne $saved.PSObject.Properties["ConfigVersion"]) { $ver = [int]$saved.ConfigVersion }
     }
     if ($ver -lt 4) {
         # v3 configs: anything still on an old default moves to the new design's
@@ -797,6 +928,8 @@ function Read-Config {
         if ([int]$cfg.RefreshSeconds -eq 20) { $cfg.RefreshSeconds = 10 }
     }
     $cfg.ConfigVersion = 7
+    $Script:Team = Read-Team
+    if ($Script:Team) { Merge-Team $cfg $Script:Team ($null -eq $saved) }
     return $cfg
 }
 
@@ -822,7 +955,6 @@ function Normalize-Config {
     if ($null -eq $c.WorkDays) { $c.WorkDays = "Mon,Tue,Wed,Thu,Fri" }
     if ($null -eq $c.BreakKeywords) { $c.BreakKeywords = "break, lunch" }
     if ($null -eq $c.LockKeepWords) { $c.LockKeepWords = $Script:Defaults.LockKeepWords }
-    if ([string]::IsNullOrWhiteSpace([string]$c.VoiceHotkey)) { $c.VoiceHotkey = $Script:Defaults.VoiceHotkey }
     try { $c.FocusMinutes      = [int](Limit $c.FocusMinutes 5 180) }      catch { $c.FocusMinutes = 25 }
     try { $c.FocusBreakMinutes = [int](Limit $c.FocusBreakMinutes 0 60) }  catch { $c.FocusBreakMinutes = 5 }
     $c.Favorites = @(@($c.Favorites) | Where-Object { $_ -and $_.Id } | Select-Object -First 5 |
@@ -830,13 +962,19 @@ function Normalize-Config {
 }
 
 function Save-Config {
-    if ($RenderPreview) { return }    # preview uses sample data; never persist it
+    if ($Script:SideJob) { return }    # previews and tools work on a copy; never persist it
     try {
         if (-not (Test-Path $ConfigDir)) { New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null }
         # write-then-rename so a crash mid-save can't leave a half-written file
         $tmp = "$ConfigPath.tmp"
         [pscustomobject]$Script:Cfg | ConvertTo-Json -Depth 4 | Set-Content -Path $tmp -Encoding UTF8
-        Move-Item -Path $tmp -Destination $ConfigPath -Force
+        # swapped in one step; a scanner or backup may have the file open for a
+        # moment, so try again before settling for a plain overwrite
+        for ($i = 0; $i -lt 4 -and (Test-Path $tmp); $i++) {
+            try { if (Test-Path $ConfigPath) { [IO.File]::Replace($tmp, $ConfigPath, [NullString]::Value) } else { [IO.File]::Move($tmp, $ConfigPath) } }
+            catch { Start-Sleep -Milliseconds 40 }
+        }
+        if (Test-Path $tmp) { Copy-Item $tmp $ConfigPath -Force -ErrorAction Stop; Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
     } catch { Write-Log "Config save failed: $($_.Exception.Message)" }
 }
 
@@ -896,6 +1034,7 @@ $Script:Cfg = Read-Config
 Normalize-Config
 if (-not [string]::IsNullOrWhiteSpace($Script:Cfg.ApiKey)) { Set-ApiKey ([string]$Script:Cfg.ApiKey) }
 Save-Config
+if (-not $Script:SideJob -and $Script:Cfg.ApiKeyProtected) { Copy-Item $ConfigPath "$ConfigPath.bak" -Force -ErrorAction SilentlyContinue }
 
 function ToColor([string]$hex) {
     try { return [System.Drawing.ColorTranslator]::FromHtml($hex) } catch { return [System.Drawing.Color]::Gray }
@@ -950,28 +1089,21 @@ if ($Diagnose) {
         $ap = (Get-ItemProperty $AppPathKey -ErrorAction SilentlyContinue).'(default)'
         Write-Host "    Win+R Everhour: $(if ($ap) { 'registered' } else { 'not registered' })"
 
-        if (-not (Test-Path $VbsLauncher)) {
-            Write-Host "    Launcher file: MISSING ($VbsLauncher)" -ForegroundColor Red
-            $ok = $false
-        } else {
-            Write-Host "    Launcher file: FOUND"
-            $vbsText = Get-Content $VbsLauncher -Raw
-            if ($vbsText -notmatch "headless") { Write-Host "    ** Old launcher - may flash a console at login. Start the widget once to update it. **" -ForegroundColor Yellow }
-            $m = [regex]::Match($vbsText, '-File\s+""([^"]+)""')
-            if ($m.Success) {
-                $target = $m.Groups[1].Value
-                Write-Host "      points at: $target"
-                if (Test-Path $target) {
-                    Write-Host "      that file exists: YES"
-                    if ($target -ne $ScriptPath) {
-                        Write-Host "    ** Points at a DIFFERENT copy than the one you just ran. **" -ForegroundColor Yellow
-                        Write-Host "       Start the widget from the copy you want and this corrects itself."
-                    }
-                } else {
-                    Write-Host "      that file exists: NO - startup is broken" -ForegroundColor Red
-                    Write-Host "       Fix: run 'Start Everhour Widget.vbs' once from this folder."
-                    $ok = $false
+        if ($runVal -and $runVal -match '\.vbs') { Write-Host "    ** Old launcher. Start the widget once to update it. **" -ForegroundColor Yellow }
+        $m = [regex]::Match([string]$(if ($runVal) { $runVal } else { $task.Actions[0].Arguments }), '-File\s+"([^"]+)"')
+        if ($m.Success) {
+            $target = $m.Groups[1].Value
+            Write-Host "      starts: $target"
+            if (Test-Path $target) {
+                Write-Host "      that file exists: YES"
+                if ($target -ne $ScriptPath) {
+                    Write-Host "    ** Starts a DIFFERENT copy than the one you just ran. **" -ForegroundColor Yellow
+                    Write-Host "       Start the widget from the copy you want and this corrects itself."
                 }
+            } else {
+                Write-Host "      that file exists: NO - startup is broken" -ForegroundColor Red
+                Write-Host "       Fix: run 'Install Everhour Widget.cmd' again."
+                $ok = $false
             }
         }
     }
@@ -987,36 +1119,6 @@ if ($Diagnose) {
     else { Write-Host "    Running $($procs.Count) copies - that's a duplicate." -ForegroundColor Yellow }
     Write-Host ""
 
-    Write-Host "[3b] Voice commands" -ForegroundColor Yellow
-    $voiceOk = $false
-    try {
-        Add-Type -AssemblyName System.Speech -ErrorAction Stop
-        $sapi = @([System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() | ForEach-Object { $_.Culture.Name })
-        if ($sapi.Count) { Write-Host "    Classic speech (SAPI): $($sapi -join ', ')" -ForegroundColor Green; $voiceOk = $true }
-        else { Write-Host "    Classic speech (SAPI): none installed" }
-    } catch { Write-Host "    Classic speech (SAPI): not available ($($_.Exception.Message))" }
-    try {
-        $null = [Windows.Media.SpeechRecognition.SpeechRecognizer, Windows.Media.SpeechRecognition, ContentType = WindowsRuntime]
-        $rt = @([Windows.Media.SpeechRecognition.SpeechRecognizer]::SupportedGrammarLanguages | ForEach-Object { $_.LanguageTag })
-        if ($rt.Count) { Write-Host "    Windows speech (OneCore): $($rt -join ', ')" -ForegroundColor Green; $voiceOk = $true }
-        else { Write-Host "    Windows speech (OneCore): no speech pack installed" }
-    } catch { Write-Host "    Windows speech (OneCore): not available" }
-    $cscPath = Join-Path ([System.Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) "csc.exe"
-    Write-Host "    .NET compiler for the voice helper: $(if (Test-Path $cscPath) { 'present' } else { 'MISSING' })"
-    $micKeys = @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
-                 "HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
-                 "HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged")
-    $micBlocked = $false
-    foreach ($k in $micKeys) { if ((Get-ItemProperty $k -ErrorAction SilentlyContinue).Value -eq "Deny") { $micBlocked = $true } }
-    if ($micBlocked) { Write-Host "    Microphone privacy: BLOCKED for apps - Settings > Privacy > Microphone" -ForegroundColor Red; $voiceOk = $false }
-    else { Write-Host "    Microphone privacy: allowed" }
-    $mics = @(Get-PnpDevice -Class AudioEndpoint -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match 'Microphone|Mic|Headset|Array|Input' } | ForEach-Object { $_.FriendlyName })
-    if ($mics.Count) { Write-Host "    Microphones: $($mics -join '; ')" } else { Write-Host "    Microphones: none found" -ForegroundColor Red; $voiceOk = $false }
-    Write-Host "    Voice shortcut: $($Script:Cfg.VoiceHotkey)  (on: $([bool]$Script:Cfg.VoiceEnabled))"
-    if ($voiceOk) { Write-Host "    VERDICT: voice should work." -ForegroundColor Green }
-    else { Write-Host "    VERDICT: voice can't work yet - see the red lines above. For no speech: Settings > Time & language > Speech > add your language's speech pack." -ForegroundColor Red }
-    Write-Host ""
-
     Write-Host "[4] Everhour connection" -ForegroundColor Yellow
     $key = Get-ApiKey
     if ([string]::IsNullOrWhiteSpace($key)) {
@@ -1025,14 +1127,14 @@ if ($Diagnose) {
         Write-Host "    Key storage: $(if ($Script:Cfg.ApiKeyProtected) { 'encrypted (Windows DPAPI)' } else { 'plain text' })"
         $hdr = @{ "X-Api-Key" = $key }
         try {
-            $me = Invoke-RestMethod -Uri "$ApiBase/users/me" -Headers $hdr -TimeoutSec 20
+            $me = Invoke-RestMethod -Uri "$ApiBase/users/me" -Headers $hdr -TimeoutSec 20 -MaximumRedirection 0
             Write-Host "    Key works. Signed in as: $($me.name)" -ForegroundColor Green
 
             # Numbers behind "today" - lets us check the widget adds them up the
             # same way Everhour does.
-            $t = Invoke-RestMethod -Uri "$ApiBase/timers/current" -Headers $hdr -TimeoutSec 20
+            $t = Invoke-RestMethod -Uri "$ApiBase/timers/current" -Headers $hdr -TimeoutSec 20 -MaximumRedirection 0
             $d = (Get-Date).ToString("yyyy-MM-dd")
-            $recs = @(Invoke-RestMethod -Uri "$ApiBase/users/$($me.id)/time?from=$d&to=$d&limit=500" -Headers $hdr -TimeoutSec 20)
+            $recs = @(Invoke-RestMethod -Uri "$ApiBase/users/$($me.id)/time?from=$d&to=$d&limit=500" -Headers $hdr -TimeoutSec 20 -MaximumRedirection 0)
             $sum = 0; $forTask = 0
             foreach ($r in $recs) {
                 if ($null -eq $r) { continue }
@@ -1077,7 +1179,8 @@ if ($TestAutostart) {
         Write-Host "Start the widget once first." ; Write-Host ""
         exit
     }
-    $tgt = Join-Path $env:WINDIR "System32\wscript.exe"; $arg = "`"$VbsLauncher`""
+    $rm = [regex]::Match([string]$runVal, '^"([^"]+)"\s*(.*)$')
+    $tgt = $rm.Groups[1].Value; $arg = $rm.Groups[2].Value
     Write-Host "Windows will run:  $tgt $arg"
     Write-Host ""
 
@@ -1116,7 +1219,7 @@ if ($TestAutostart) {
 # shortcut) asks the running one to come to the front instead.
 $Script:Mutex = New-Object System.Threading.Mutex($false, "Local\EverhourWidgetSingleInstance")
 $Script:ShowSignal = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, "Local\EverhourWidgetShow")
-if (-not $RenderPreview) {
+if (-not $Script:SideJob) {
     $mine = $true
     try { $mine = $Script:Mutex.WaitOne(0, $false) }
     catch [System.Threading.AbandonedMutexException] { $mine = $true } catch { }
@@ -1142,10 +1245,11 @@ $Script:ApiWorker = {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch { }
     foreach ($rq in $Requests) {
-        $res = [pscustomobject]@{ Name = $rq.Name; Ok = $false; Code = 0; Data = $null; Error = ""; At = $null }
+        $res = [pscustomobject]@{ Name = $rq.Name; Ok = $false; Code = 0; Data = $null; Error = ""; At = $null; Wait = 0 }
         $t0 = [DateTime]::Now
         try {
-            $p = @{ Uri = $Base + $rq.Path; Headers = @{ "X-Api-Key" = $Key }; Method = $rq.Method; TimeoutSec = 20; UseBasicParsing = $true }
+            # no redirects: the key must never travel to another address
+            $p = @{ Uri = $Base + $rq.Path; Headers = @{ "X-Api-Key" = $Key }; Method = $rq.Method; TimeoutSec = 20; UseBasicParsing = $true; MaximumRedirection = 0; ErrorAction = "Stop" }
             # Everhour answers 415 to a POST/PUT without a JSON body (clock-out
             # has nothing to send), so those always carry one, even if empty
             $body = $rq.Body
@@ -1154,10 +1258,20 @@ $Script:ApiWorker = {
                 $p.Body = [Text.Encoding]::UTF8.GetBytes($body)
                 $p.ContentType = "application/json; charset=utf-8"
             }
-            $res.Data = Invoke-RestMethod @p
-            $res.Ok = $true; $res.Code = 200
+            $resp = Invoke-WebRequest @p
+            $res.Code = [int]$resp.StatusCode
+            if ($res.Code -ge 300) { throw "unexpected redirect ($($res.Code))" }
+            # Everhour's answers name no text encoding, and PowerShell would then
+            # read them as Latin-1 and garble names and notes; they are UTF-8
+            $txt = ""
+            if ($resp.RawContentStream) { $txt = [Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray()) }
+            if ($txt.Trim()) { $res.Data = $txt | ConvertFrom-Json }
+            $res.Ok = $true
         } catch {
-            if ($_.Exception.Response) { try { $res.Code = [int]$_.Exception.Response.StatusCode } catch { } }
+            if ($_.Exception.Response) {
+                try { $res.Code = [int]$_.Exception.Response.StatusCode } catch { }
+                try { $res.Wait = [int]$_.Exception.Response.Headers["Retry-After"] } catch { }
+            }
             $res.Error = $_.Exception.Message
         }
         # the server read its clock about half-way through the round trip
@@ -1184,17 +1298,34 @@ function Invoke-Api {
 $Script:BackoffUntil = [DateTime]::MinValue
 $Script:SlowUntil    = [DateTime]::MinValue
 
+$Script:FailRun      = 0          # polls failed in a row: ask less often until one works
+$Script:FailLogged   = @{}        # the same failure is logged once in ten minutes
+
 function Note-ApiResult($r) {
+    if ($r.Name -eq "timer") { if ($r.Ok) { $Script:FailRun = 0 } else { $Script:FailRun++ } }
     if ($r.Ok) { return }
     if ($r.Code -eq 429) {
-        # Back off in memory only. v3 wrote a slower refresh into the config
-        # and never undid it.
-        $Script:BackoffUntil = (Get-Date).AddSeconds(60)
+        # Back off in memory only, for as long as Everhour asks. v3 wrote a
+        # slower refresh into the config and never undid it.
+        $Script:BackoffUntil = (Get-Date).AddSeconds([Math]::Max(30, [Math]::Min(600, [int]$r.Wait)))
         $Script:SlowUntil    = (Get-Date).AddMinutes(10)
-        Write-Log "Rate limited (429) on $($r.Name); slowing down for 10 minutes"
-    } elseif ($r.Code -ne 401 -and $r.Code -ne 403) {
-        Write-Log "API $($r.Name) failed ($($r.Code)): $($r.Error)"
     }
+    if ($r.Code -eq 401 -or $r.Code -eq 403) { return }
+    $k = "$($r.Name)|$($r.Code)"
+    if ($Script:FailLogged[$k] -and ((Get-Date) - $Script:FailLogged[$k]).TotalMinutes -lt 10) { return }
+    $Script:FailLogged[$k] = Get-Date
+    Write-Log "API $($r.Name) failed ($($r.Code)): $($r.Error)$(if ($r.Code -eq 429) { ' - slowing down for 10 minutes' })"
+}
+
+# Seconds between two looks at the timer. Longer while the screen is locked
+# and after failures, and never quite the same on two PCs.
+$Script:PollJitter = Get-Random -Minimum 0.9 -Maximum 1.1
+function Get-PollInterval {
+    $n = [double]$Script:Cfg.RefreshSeconds
+    if ((Get-Date) -lt $Script:SlowUntil) { $n = [Math]::Max($n, 60) }
+    if ($Script:ScreenLocked -and -not $Script:LockBreak) { $n = [Math]::Max($n, 60) }
+    if ($Script:FailRun -ge 3) { $n = [Math]::Max($n, [Math]::Min(60, $n * [Math]::Pow(2, $Script:FailRun - 2))) }
+    return $n * $Script:PollJitter
 }
 
 function Pump-Jobs {
@@ -1456,8 +1587,6 @@ function Apply-TimerData($d, $at) {
             $Script:Cfg.LastTaskName = $Script:TaskName
             Save-Config
         }
-        # the work you were on: "back to work" by voice returns here
-        if (-not (Test-IsBreak $Script:TaskName)) { $Script:LastWork = @{ Id = $Script:TaskId; Name = $Script:TaskName; Comment = [string]$Script:TimerComment } }
         # remember the break task, so focus sessions can switch to it for you
         if ((Test-IsBreak $Script:TaskName) -and $Script:Cfg.BreakTaskId -ne $Script:TaskId) {
             $Script:Cfg.BreakTaskId = $Script:TaskId
@@ -1501,6 +1630,7 @@ function On-Poll($m) {
     if ($me -and $me.Ok -and $me.Data -and $me.Data.id) {
         $Script:UserId = $me.Data.id
         $Script:UserName = [string]$me.Data.name
+        if ($Script:Cfg.ClockInOut -and $Script:ClockState -eq "") { $Script:PollAgain = $true }    # now it can ask for the clock too
     }
     $t = $m["timer"]
     if ($t) {
@@ -1584,6 +1714,7 @@ function On-Records($m) {
 # ===========================================================================
 function Start-Timer([string]$TaskId, [string]$TaskName, [string]$Comment, [string]$DoneText = "Started") {
     if ($Script:ActionBusy -or -not $TaskId) { return }
+    if ($Script:LockResume) { $Script:LockResume = $null; Save-LockBreak $null }    # you chose a task yourself
     $Script:ActionBusy = $true
     $body = @{ task = $TaskId; userDate = (Get-Date).ToString("yyyy-MM-dd") }
     if (-not [string]::IsNullOrWhiteSpace($Comment)) { $body.comment = $Comment.Trim() }
@@ -1599,10 +1730,13 @@ function Start-Timer([string]$TaskId, [string]$TaskName, [string]$Comment, [stri
             $Script:ClockAt = [DateTime]::MinValue    # Everhour may clock you in with the timer
             Play-Sound "start"
             Set-Toast $Script:StartDoneText 2
+            Complete-Resume $true
         } elseif ($r -and ($r.Code -eq 401 -or $r.Code -eq 403)) {
             Set-Toast "Key rejected" 5 -IsError
+            Complete-Resume $false
         } else {
             Set-Toast "Couldn't start the timer" 5 -IsError
+            Complete-Resume $false
         }
         Request-Poll -Force
     }
@@ -1635,6 +1769,8 @@ function Resume-LastTask {
 
 function Toggle-Timer {
     if ($Script:LastError -eq "AUTH") { Change-ApiKey | Out-Null; return }
+    # nothing known yet: a timer may be running already, started somewhere else
+    if (-not $Script:FirstPollDone) { Set-Toast "Still connecting, try again" 3; Request-Poll -Force; return }
     if ($Script:IsRunning) { Stop-Timer }
     elseif ((Get-Mode) -eq "clockedout") { Clock-In }
     else { Resume-LastTask }
@@ -1653,7 +1789,6 @@ $Script:ClockInAt  = $null
 $Script:ClockOutAt = $null
 $Script:ClockAt    = [DateTime]::MinValue
 $Script:ClockBusy  = $false
-$Script:ClockLogged = $false
 
 function Test-ClockOn { return ([bool]$Script:Cfg.ClockInOut -and $Script:ClockState -in @("in", "out")) }
 
@@ -1663,8 +1798,9 @@ function Get-ClockRequest {
     $due = if ($Script:ClockState -eq "na") { 1800 } else { 15 }
     if ($age -lt $due) { return $null }
     $Script:ClockAt = Get-Date
-    # a week back, to learn whether this account uses timecards at all
-    $from = (Get-Date).AddDays(-7).ToString("yyyy-MM-dd"); $to = (Get-Date).ToString("yyyy-MM-dd")
+    # a week back, until we know this account uses timecards at all; then today
+    $back = if ($Script:ClockUsed) { 0 } else { -7 }
+    $from = (Get-Date).AddDays($back).ToString("yyyy-MM-dd"); $to = (Get-Date).ToString("yyyy-MM-dd")
     return @{ Name = "clock"; Path = "/users/$($Script:UserId)/timecards?from=$from&to=$to" }
 }
 
@@ -1708,10 +1844,6 @@ function On-Clock($r) {
         return
     }
     $cards = @($r.Data | Where-Object { $_ })
-    if (-not $Script:ClockLogged -and $cards.Count) {
-        $Script:ClockLogged = $true
-        try { Write-Log ("Timecard sample: " + ($cards[-1] | ConvertTo-Json -Depth 4 -Compress)) } catch { }
-    }
     if (@($cards | Where-Object { $_.clockIn -or $_.history }).Count -gt 0) { $Script:ClockUsed = $true }
     $todayStr = (Get-Date).ToString("yyyy-MM-dd")
     $tc = $cards | Where-Object { [string]$_.date -eq $todayStr } | Select-Object -Last 1
@@ -1742,9 +1874,9 @@ function Clock-In {
     }
 }
 
-function Clock-Out([switch]$NoConfirm) {
+function Clock-Out {
     if ($Script:ClockBusy -or -not $Script:UserId) { return }
-    if ($Script:IsRunning -and -not $NoConfirm) {     # said out loud already counts as sure
+    if ($Script:IsRunning) {
         if (-not (Show-Message "Clock out?" "This stops '$($Script:TaskName)' and clocks you out for the day." "Clock out" "Cancel")) { return }
     }
     $Script:ClockBusy = $true
@@ -1786,11 +1918,18 @@ function Toggle-Clock { if ($Script:ClockState -eq "in") { Clock-Out } else { Cl
 #  timer running, locking changes nothing. (No timecards on the account:
 #  your work hours decide instead.)
 # ===========================================================================
-$Script:LockSeqSeen   = 0
-$Script:UnlockSeqSeen = 0
-$Script:ScreenLocked  = $false
-$Script:LockBreak     = $null      # @{ Id; Name; Comment; BreakId; BreakName; Started; TriedAt }
-$Script:LockResume    = $null      # set on unlock, acted on after a fresh poll
+$Script:LockSeqSeen  = 0
+$Script:ScreenLocked = $false
+$Script:LockedAt     = Get-Date
+$Script:LockCheck    = $false      # just locked: decide what to do (waits for a request on its way)
+# One lock break, a single object that moves along: LockBreak while locked,
+# LockResume after unlocking until fresh data is in, ResumeTry while the switch
+# back is on its way. @{ Id; Name; Comment; BreakId; BreakName; Started; TriedAt;
+# LockedAt; StartedAt; UnlockedAt; Tries; Restart }
+$Script:LockBreak    = $null
+$Script:LockResume   = $null
+$Script:LockAsk      = $null
+$Script:ResumeTry    = $null
 $Script:BreakFindAt   = [DateTime]::MinValue
 
 function Test-OnTheClock {
@@ -1848,18 +1987,40 @@ function Test-MicInUse {
     return $false
 }
 
-function On-ScreenLock {
-    $Script:ScreenLocked = $true
-    $Script:LockResume = $null
-    if (-not $Script:Cfg.BreakOnLock -or -not $Script:IsRunning -or $Script:LastError) { return }
-    if (Test-IsBreak $Script:TaskName) { return }
-    if (-not (Test-OnTheClock)) { return }
+# Does locking the screen now mean a break?
+function Test-LockBreaks {
+    if (-not $Script:Cfg.BreakOnLock -or -not $Script:IsRunning -or $Script:LastError -eq "AUTH") { return $false }
+    if (Test-IsBreak $Script:TaskName) { return $false }
+    if (-not (Test-OnTheClock)) { return $false }
     if ((Test-KeepsWorking $Script:TaskName) -or (Test-KeepsWorking ([string]$Script:TimerComment))) {
-        Write-Log "Screen locked: kept on '$($Script:TaskName)' (meeting / offline work)"; return
+        Write-Log "Screen locked: timer left running (meeting / offline work)"; return $false
     }
-    if (Test-MicInUse) { Write-Log "Screen locked: kept on the task (a call is using the microphone)"; return }
-    $Script:LockBreak = @{ Id = $Script:TaskId; Name = $Script:TaskName; Comment = [string]$Script:TimerComment
-                           BreakId = ""; BreakName = ""; Started = $false; TriedAt = [DateTime]::MinValue }
+    if (Test-MicInUse) { Write-Log "Screen locked: kept on the task (a call is using the microphone)"; return $false }
+    return $true
+}
+
+function On-ScreenLock([DateTime]$At) {
+    $Script:ScreenLocked = $true
+    $Script:LockedAt = $At
+    $Script:LockCheck = $true
+    Check-LockStart
+}
+function Check-LockStart {
+    # a timer being switched right now, or nothing known yet: decide once that's in
+    if (-not $Script:LockCheck -or $Script:ActionBusy -or -not $Script:FirstPollDone) { return }
+    if ($Script:Cfg.ClockInOut -and $Script:ClockState -eq "" -and ((Get-Date) - $Script:StartedAt).TotalSeconds -lt 60) { return }
+    $Script:LockCheck = $false
+    $lr = $Script:LockResume
+    if ($lr) {
+        # locked again before the switch back happened: still the same break
+        $Script:LockResume = $null
+        $lr.TriedAt = [DateTime]::MinValue
+        $Script:LockBreak = $lr
+    } elseif (Test-LockBreaks) {
+        $Script:LockBreak = @{ Id = $Script:TaskId; Name = $Script:TaskName; Comment = [string]$Script:TimerComment
+                               BreakId = ""; BreakName = ""; Started = $false; TriedAt = [DateTime]::MinValue
+                               LockedAt = $Script:LockedAt; StartedAt = $null; UnlockedAt = $null; Tries = 0; Restart = $false }
+    }
     Try-LockBreak
 }
 
@@ -1872,16 +2033,20 @@ function Try-LockBreak {
     if (-not $Script:Cfg.BreakTaskId) { Find-BreakTask; return }    # tries again next round
     $lb.BreakId = [string]$Script:Cfg.BreakTaskId; $lb.BreakName = [string]$Script:Cfg.BreakTaskName
     $Script:ActionBusy = $true
+    $Script:LockAsk = $lb
     $body = @{ task = $lb.BreakId; userDate = (Get-Date).ToString("yyyy-MM-dd"); comment = "Screen inactive" }
     Invoke-Api -Requests @(@{ Name = "lockbreak"; Path = "/timers"; Method = "Post"; Body = $body }) -OnDone {
         param($m)
         $Script:ActionBusy = $false
         $r = $m["lockbreak"]
-        $lb = $Script:LockBreak
+        $lb = $Script:LockAsk; $Script:LockAsk = $null
         if ($r -and $r.Ok -and $lb) {
+            # maybe unlocked meanwhile: then $lb is LockResume by now, and the next poll switches back
             $lb.Started = $true
+            $lb.StartedAt = Get-Date
             if ($r.Data -and $r.Data.status -eq "active") { Apply-TimerData $r.Data $r.At }
-            Write-Log "Screen locked: break started (was on task $($lb.Id))"
+            Save-LockBreak $lb
+            Write-Log "Screen locked: break started"
         }
         Request-Poll -Force
     }
@@ -1889,397 +2054,116 @@ function Try-LockBreak {
 
 function On-ScreenUnlock {
     $Script:ScreenLocked = $false
+    $Script:LockCheck = $false
     $lb = $Script:LockBreak
     $Script:LockBreak = $null
-    if (-not $lb -or -not $lb.Started) { return }
-    # decide on fresh data: the last poll may be from before a sleep
-    $lb.Expires = (Get-Date).AddMinutes(3)
+    if (-not $lb) { return }
+    # a focus session waits while you're away
+    if ($Script:FocusPhase -eq "focus") { $Script:FocusEnd = $Script:FocusEnd + ((Get-Date) - $Script:LockedAt) }
+    # decide on fresh data: the last poll may be from before a sleep, and the
+    # request for the break may still be on its way
+    $lb.UnlockedAt = Get-Date
     $Script:LockResume = $lb
     Request-Poll -Force
+}
+
+# Remembered on disk too: a restart or a flat battery during the break must
+# not leave you on the break task when you come back.
+function Save-LockBreak($lb) {
+    $new = if ($lb) { [pscustomobject]@{ Id = $lb.Id; Name = $lb.Name; Comment = $lb.Comment; BreakId = $lb.BreakId; At = $lb.LockedAt.ToString("o") } } else { $null }
+    if (-not $new -and -not $Script:Cfg.LockBreakState) { return }
+    $Script:Cfg.LockBreakState = $new
+    Save-Config
+}
+function Restore-LockBreak {
+    $st = $Script:Cfg.LockBreakState
+    if (-not $st -or -not $st.Id -or -not $st.BreakId) { return }
+    $at = Get-Date
+    try { $at = [DateTime]::Parse([string]$st.At, [Globalization.CultureInfo]::InvariantCulture) } catch { }
+    $lb = @{ Id = [string]$st.Id; Name = [string]$st.Name; Comment = [string]$st.Comment; BreakId = [string]$st.BreakId; BreakName = ""
+             Started = $true; TriedAt = [DateTime]::MinValue; LockedAt = $at; StartedAt = $at; UnlockedAt = (Get-Date); Tries = 0; Restart = $true }
+    # still locked: the break goes on until someone is there
+    if ($Script:ScreenLocked) { $Script:LockBreak = $lb; $Script:LockCheck = $false } else { $Script:LockResume = $lb }
 }
 
 # Called after every successful poll.
 function Check-LockResume {
     $lr = $Script:LockResume
-    if (-not $lr) { return }
-    if ((Get-Date) -gt $lr.Expires) { $Script:LockResume = $null; return }
-    if ($Script:ActionBusy) { return }
+    if (-not $lr -or $Script:ScreenLocked -or $Script:ActionBusy -or $Script:PollAgain) { return }
     $Script:LockResume = $null
     # only if the break we started is still running, and you're still on the clock
-    if (-not $Script:IsRunning -or $Script:TaskId -ne $lr.BreakId) { return }
-    if ((Test-ClockOn) -and $Script:ClockUsed -and $Script:ClockState -ne "in") { return }
+    $ours = $lr.BreakId -and $Script:IsRunning -and $Script:TaskId -eq $lr.BreakId -and
+            ($Script:TimerComment -eq "Screen inactive" -or (-not $Script:TimerComment -and -not $lr.Restart))
+    if (-not $ours) {
+        Save-LockBreak $null
+        if ($Script:IsRunning -and $Script:TaskId -eq $lr.Id) { Show-BreakGap $lr }
+        return
+    }
+    if ((Test-ClockOn) -and $Script:ClockUsed -and $Script:ClockState -ne "in") { Save-LockBreak $null; return }
+    # locked and gone for the day: don't put a new day on yesterday's task
+    if (($lr.UnlockedAt - $lr.LockedAt).TotalHours -ge 6) {
+        Save-LockBreak $null
+        Write-Log "Locked for more than 6 hours: break left running"
+        Show-Balloon "Your break is still running" "It started when you locked the screen at $($lr.LockedAt.ToString('HH:mm, d MMM')). Start your task when you're ready, and correct the break in Everhour if you had gone home." "picker"
+        return
+    }
+    $Script:ResumeTry = $lr
     Start-Timer $lr.Id $lr.Name $lr.Comment "Welcome back"
+}
+# The switch back to the task went through, or didn't: then again after the next poll.
+function Complete-Resume([bool]$Ok) {
+    $lr = $Script:ResumeTry
+    if (-not $lr) { return }
+    $Script:ResumeTry = $null
+    if ($Ok) { Save-LockBreak $null; Show-BreakGap $lr; return }
+    $lr.Tries++
+    if ($lr.Tries -lt 5) { $Script:LockResume = $lr; return }
+    Save-LockBreak $null
+    Write-Log "Couldn't switch back to the task after the lock break"
+    Show-Balloon "You're still on a break" "Everhour didn't accept the switch back to $($lr.Name). Start it from the widget." "picker"
+}
+# Say so when the break isn't the time you were away (no internet, no break task).
+function Show-BreakGap($lr) {
+    $from = if ($lr.StartedAt) { $lr.StartedAt } else { $lr.UnlockedAt }
+    $late = [int][Math]::Floor(($from - $lr.LockedAt).TotalMinutes)
+    $over = if ($lr.StartedAt -and -not $lr.Restart) { [int][Math]::Floor(((Get-Date) - $lr.UnlockedAt).TotalMinutes) } else { 0 }
+    if ($late -ge 2) {
+        $why = if ($lr.BreakId) { "Everhour couldn't be reached while the screen was locked" } else { "The widget doesn't know your break task yet (start it once)" }
+        Write-Log "Lock break: $late min not counted as break"
+        Show-Balloon "Your break is missing $late min" "$why, so that time stayed on $($lr.Name)." ""
+    } elseif ($over -ge 2) {
+        Write-Log "Lock break: ran $over min too long"
+        Show-Balloon "Your break is $over min too long" "Everhour couldn't be reached after you unlocked. You're back on $($lr.Name) now." ""
+    }
+}
+
+function Read-LockState { return @{ Seq = [EhLock]::Seq; Locked = [EhLock]::Locked; LockedAt = [EhLock]::LockedAt; UnlockedAt = [EhLock]::UnlockedAt } }
+
+function Start-LockWatch {
+    if (-not $Script:HasWinApi) { return }
+    try {
+        [EhLock]::Start()
+        $st = Read-LockState
+        $Script:LockSeqSeen = $st.Seq
+        if ($st.Locked) { $Script:ScreenLocked = $true; $Script:LockedAt = Get-Date; $Script:LockCheck = $true }
+    } catch { Write-Log "Lock watch failed: $($_.Exception.Message)" }
 }
 
 function Check-ScreenLock {
     if (-not $Script:HasWinApi) { return }
     try {
-        $ls = [EhLock]::LockSeq; $us = [EhLock]::UnlockSeq
-        if ($ls -ne $Script:LockSeqSeen) { $Script:LockSeqSeen = $ls; On-ScreenLock }
-        if ($us -ne $Script:UnlockSeqSeen) { $Script:UnlockSeqSeen = $us; On-ScreenUnlock }
-        if ($Script:ScreenLocked -and $Script:LockBreak) { Try-LockBreak }
-    } catch { }
-}
-
-# ===========================================================================
-#  VOICE COMMANDS
-#  Click the mic on the widget (or press the voice shortcut, Ctrl+Alt+V) and
-#  say a command: "start break", "back to work", "clock in", "clock out",
-#  "stop timer", "start timer", or "start <favourite task>". It uses the
-#  offline speech recogniser built into Windows and listens only for these
-#  phrases, for a few seconds, only after you ask - nothing leaves the PC.
-#  The C# part is compiled on first use (needs System.Speech).
-# ===========================================================================
-$Script:VoiceSrc = @"
-using System;
-using System.Globalization;
-using System.Speech.Recognition;
-
-public static class EhVoice {
-    static SpeechRecognitionEngine eng;
-    static string loadedKey = "";
-    public static volatile string State = "idle";      // idle, listening, done, error
-    public static string Text = "", Error = "", Culture = "";
-    public static float Confidence = 0;
-
-    static RecognizerInfo Pick() {
-        RecognizerInfo best = null;
-        string[] prefer = { "en-IN", "en-US", "en-GB" };
-        foreach (string c in prefer) {
-            foreach (RecognizerInfo r in SpeechRecognitionEngine.InstalledRecognizers()) {
-                if (r.Culture.Name.Equals(c, StringComparison.OrdinalIgnoreCase)) { return r; }
+        $st = Read-LockState
+        if ($st.Seq -ne $Script:LockSeqSeen) {
+            $Script:LockSeqSeen = $st.Seq
+            if ($st.Locked -and -not $Script:ScreenLocked) { On-ScreenLock $st.LockedAt }
+            elseif (-not $st.Locked -and $Script:ScreenLocked) { On-ScreenUnlock }
+            elseif (-not $st.Locked -and ($st.UnlockedAt - $st.LockedAt).TotalMinutes -ge 2 -and (Test-LockBreaks)) {
+                # the PC slept right through both
+                Show-BreakGap @{ Name = $Script:TaskName; BreakId = "-"; LockedAt = $st.LockedAt; UnlockedAt = $st.UnlockedAt; StartedAt = $null }
             }
         }
-        foreach (RecognizerInfo r in SpeechRecognitionEngine.InstalledRecognizers()) {
-            if (best == null || r.Culture.TwoLetterISOLanguageName == "en") { best = r; }
-        }
-        return best;
-    }
-    public static bool Available() { try { return Pick() != null; } catch { return false; } }
-
-    public static void Listen(string[] phrases, double seconds) {
-        if (State == "listening") { return; }
-        Text = ""; Error = ""; Confidence = 0;
-        try {
-            if (eng == null) {
-                RecognizerInfo ri = Pick();
-                if (ri == null) { throw new InvalidOperationException("No speech recogniser is installed in Windows."); }
-                eng = new SpeechRecognitionEngine(ri);
-                Culture = ri.Culture.Name;
-                eng.RecognizeCompleted += Done;
-            }
-            string key = string.Join("|", phrases);
-            if (key != loadedKey) {
-                eng.UnloadAllGrammars();
-                GrammarBuilder gb = new GrammarBuilder(new Choices(phrases));
-                gb.Culture = eng.RecognizerInfo.Culture;
-                eng.LoadGrammar(new Grammar(gb));
-                loadedKey = key;
-            }
-            eng.SetInputToDefaultAudioDevice();          // follows a headset plugged in later
-            eng.InitialSilenceTimeout = TimeSpan.FromSeconds(seconds);
-            eng.BabbleTimeout = TimeSpan.FromSeconds(seconds);
-            eng.EndSilenceTimeout = TimeSpan.FromMilliseconds(450);
-            State = "listening";
-            eng.RecognizeAsync(RecognizeMode.Single);
-        } catch (Exception ex) { Error = ex.Message; State = "error"; }
-    }
-    static void Done(object s, RecognizeCompletedEventArgs e) {
-        try { eng.SetInputToNull(); } catch { }           // let go of the microphone at once
-        if (e.Error != null) { Error = e.Error.Message; State = "error"; return; }
-        if (e.Result != null) { Text = e.Result.Text; Confidence = e.Result.Confidence; }
-        State = "done";
-    }
-    public static void Cancel() { try { if (eng != null && State == "listening") { eng.RecognizeAsyncCancel(); } } catch { } }
-    public static void Reset() { State = "idle"; }
-}
-"@
-
-# The second engine: Windows 10/11's own (OneCore) speech recogniser, through
-# WinRT. The old SAPI one above only exists on some Windows languages (e.g.
-# English-US); OneCore comes with each language's speech pack (English-India
-# too). Used when SAPI isn't there. A list of phrases keeps it offline - no
-# "online speech" consent needed. Compiled with the .NET csc.exe against the
-# Windows metadata, since Add-Type can't reference .winmd files.
-$Script:VoiceRtSrc = @"
-using System;
-using System.Threading;
-using Windows.Foundation;
-using Windows.Globalization;
-using Windows.Media.SpeechRecognition;
-
-public static class EhVoiceRt {
-    static SpeechRecognizer rec;
-    static string loadedKey = "";
-    public static volatile string State = "idle";      // idle, starting, listening, done, error
-    public static string Text = "", Error = "", Language = "", Status = "";
-    public static double RawConfidence = 0;
-
-    static Language Pick() {
-        Language sys = SpeechRecognizer.SystemSpeechLanguage;
-        foreach (Language l in SpeechRecognizer.SupportedGrammarLanguages) { if (sys != null && l.LanguageTag == sys.LanguageTag) { return l; } }
-        foreach (Language l in SpeechRecognizer.SupportedGrammarLanguages) { if (l.LanguageTag.StartsWith("en", StringComparison.OrdinalIgnoreCase)) { return l; } }
-        foreach (Language l in SpeechRecognizer.SupportedGrammarLanguages) { return l; }
-        return null;
-    }
-    public static bool Available() { try { return Pick() != null; } catch { return false; } }
-
-    static T Wait<T>(IAsyncOperation<T> op) {
-        while (op.Status == AsyncStatus.Started) { Thread.Sleep(25); }
-        if (op.Status == AsyncStatus.Error) { throw new InvalidOperationException(op.ErrorCode.Message, op.ErrorCode); }
-        if (op.Status == AsyncStatus.Canceled) { throw new OperationCanceledException(); }
-        return op.GetResults();
-    }
-
-    public static void Listen(string[] phrases, double seconds, bool sync) {
-        if (State == "listening" || State == "starting") { return; }
-        Text = ""; Error = ""; Status = ""; RawConfidence = 0;
-        State = "starting";
-        if (sync) { Run(phrases, seconds); }
-        else { ThreadPool.QueueUserWorkItem(delegate { Run(phrases, seconds); }); }
-    }
-    static void Run(string[] phrases, double seconds) {
-        try {
-            string key = string.Join("|", phrases);
-            if (rec == null || key != loadedKey) {
-                if (rec != null) { rec.Dispose(); rec = null; }
-                Language l = Pick();
-                if (l == null) { throw new InvalidOperationException("No speech language is installed in Windows."); }
-                rec = new SpeechRecognizer(l);
-                Language = l.LanguageTag;
-                rec.Constraints.Add(new SpeechRecognitionListConstraint(phrases, "commands"));
-                SpeechRecognitionCompilationResult cr = Wait(rec.CompileConstraintsAsync());
-                if (cr.Status != SpeechRecognitionResultStatus.Success) { throw new InvalidOperationException("Speech setup failed: " + cr.Status); }
-                loadedKey = key;
-            }
-            rec.Timeouts.InitialSilenceTimeout = TimeSpan.FromSeconds(seconds);
-            rec.Timeouts.BabbleTimeout = TimeSpan.FromSeconds(seconds);
-            rec.Timeouts.EndSilenceTimeout = TimeSpan.FromMilliseconds(450);
-            State = "listening";
-            SpeechRecognitionResult r = Wait(rec.RecognizeAsync());
-            Status = r.Status.ToString() + "/" + r.Confidence.ToString();
-            if (r.Status == SpeechRecognitionResultStatus.Success && r.Confidence != SpeechRecognitionConfidence.Rejected) {
-                Text = r.Text; RawConfidence = r.RawConfidence;
-            }
-            State = "done";
-        } catch (Exception ex) { Error = ex.Message; State = "error"; }
-    }
-    public static void Cancel() { try { if (rec != null && State == "listening") { IAsyncAction a = rec.StopRecognitionAsync(); } } catch { } }
-    public static void Reset() { State = "idle"; }
-}
-"@
-
-$Script:VoiceReady   = $null      # SAPI loaded: $null = not tried yet
-$Script:VoiceRtReady = $null      # OneCore loaded
-$Script:VoiceEngine  = ""         # "sapi", "winrt" or "none"
-$Script:VoiceMap     = @{}        # spoken phrase -> command
-$Script:VoiceSince   = [DateTime]::MinValue
-$Script:LastWork     = $null      # the last non-break task: "back to work" goes there
-
-function Get-SrcHash([string]$src) {
-    $sha = [Security.Cryptography.SHA1]::Create()
-    return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($src + $PSVersionTable.CLRVersion))) -replace "-", "").Substring(0, 12)
-}
-
-function Import-Voice {
-    if ($null -ne $Script:VoiceReady) { return $Script:VoiceReady }
-    $Script:VoiceReady = $false
-    try {
-        if (-not ("EhVoice" -as [type])) {
-            $dll = Join-Path $ConfigDir "EhVoice-$(Get-SrcHash $Script:VoiceSrc).dll"
-            if (-not (Test-Path $dll)) {
-                Add-Type -TypeDefinition $Script:VoiceSrc -ReferencedAssemblies System.Speech -OutputAssembly $dll -OutputType Library -ErrorAction Stop
-                Get-ChildItem $ConfigDir -Filter "EhVoice-*.dll" | Where-Object { $_.FullName -ne $dll } | Remove-Item -Force -ErrorAction SilentlyContinue
-            }
-            Add-Type -Path $dll -ErrorAction Stop
-        }
-        $Script:VoiceReady = [bool][EhVoice]::Available()
-    } catch { Write-Log "Voice (SAPI) unavailable: $($_.Exception.Message)" }
-    return $Script:VoiceReady
-}
-
-function Import-VoiceRt {
-    if ($null -ne $Script:VoiceRtReady) { return $Script:VoiceRtReady }
-    $Script:VoiceRtReady = $false
-    try {
-        if (-not ("EhVoiceRt" -as [type])) {
-            $dll = Join-Path $ConfigDir "EhVoiceRt-$(Get-SrcHash $Script:VoiceRtSrc).dll"
-            if (-not (Test-Path $dll)) {
-                $fw = [System.Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()
-                $md = Join-Path $env:WINDIR "System32\WinMetadata"
-                $refs = @((Join-Path $md "Windows.Media.winmd"), (Join-Path $md "Windows.Foundation.winmd"), (Join-Path $md "Windows.Globalization.winmd"), (Join-Path $fw "System.Runtime.dll"))
-                foreach ($r in $refs) { if (-not (Test-Path $r)) { throw "missing $r" } }
-                $src = Join-Path $env:TEMP ("everhour-widget-voice-" + [guid]::NewGuid().ToString("N") + ".cs")
-                [IO.File]::WriteAllText($src, $Script:VoiceRtSrc)
-                $psi = New-Object System.Diagnostics.ProcessStartInfo (Join-Path $fw "csc.exe")
-                $psi.Arguments = "/nologo /target:library /out:`"$dll`" " + (($refs | ForEach-Object { "/r:`"$_`"" }) -join " ") + " `"$src`""
-                $psi.CreateNoWindow = $true; $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true
-                $pr = [System.Diagnostics.Process]::Start($psi)
-                $outp = $pr.StandardOutput.ReadToEnd(); $pr.WaitForExit()
-                Remove-Item $src -Force -ErrorAction SilentlyContinue
-                if (-not (Test-Path $dll)) { throw "compile failed: $(($outp -split "`n" | Where-Object { $_ -match 'error' } | Select-Object -First 2) -join ' ')" }
-                Get-ChildItem $ConfigDir -Filter "EhVoiceRt-*.dll" | Where-Object { $_.FullName -ne $dll } | Remove-Item -Force -ErrorAction SilentlyContinue
-            }
-            Add-Type -Path $dll -ErrorAction Stop
-        }
-        $Script:VoiceRtReady = [bool][EhVoiceRt]::Available()
-    } catch { Write-Log "Voice (Windows speech) unavailable: $($_.Exception.Message)" }
-    return $Script:VoiceRtReady
-}
-
-# Pick the engine once: SAPI where it exists (tested best), else OneCore.
-function Get-VoiceEngine {
-    if ($Script:VoiceEngine) { return $Script:VoiceEngine }
-    # config "VoiceEngine": auto (default), sapi or winrt - to force one if a PC's copy misbehaves
-    $pref = [string]$Script:Cfg.VoiceEngine
-    if ($pref -eq "winrt" -and (Import-VoiceRt)) { $Script:VoiceEngine = "winrt" }
-    elseif ($pref -ne "winrt" -and (Import-Voice)) { $Script:VoiceEngine = "sapi" }
-    elseif (Import-VoiceRt) { $Script:VoiceEngine = "winrt" }
-    elseif (Import-Voice) { $Script:VoiceEngine = "sapi" }
-    else { $Script:VoiceEngine = "none" }
-    $lang = switch ($Script:VoiceEngine) { "sapi" { [EhVoice]::Culture } "winrt" { "" } default { "" } }
-    Write-Log "Voice engine: $($Script:VoiceEngine) $lang"
-    return $Script:VoiceEngine
-}
-
-function Get-VoiceState {
-    switch ($Script:VoiceEngine) {
-        "sapi"  { return [string][EhVoice]::State }
-        "winrt" { return [string][EhVoiceRt]::State }
-    }
-    return "idle"
-}
-function Test-VoiceListening { return ((Get-VoiceState) -in @("listening", "starting")) }
-
-# Windows privacy switch: "Let desktop apps access your microphone".
-function Test-MicBlocked {
-    try {
-        $base = "Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
-        foreach ($k in @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone", "HKCU:\$base", "HKCU:\$base\NonPackaged")) {
-            $v = (Get-ItemProperty $k -ErrorAction SilentlyContinue).Value
-            if ($v -eq "Deny") { return $true }
-        }
-    } catch { }
-    return $false
-}
-
-# Turn an engine's error into something a person can act on.
-function Show-VoiceProblem([string]$err) {
-    Write-Log "Voice ($($Script:VoiceEngine)): $err"
-    if ($err -match 'privacy|access is denied|0x80070005|0x80045509|permission') {
-        Set-Toast "Microphone blocked by Windows" 5 -IsError
-        Show-Balloon "Microphone is off for apps" "Click here, then turn on 'Microphone access' and 'Let desktop apps access your microphone'." "micsettings"
-    } elseif ($err -match 'audio|device|input|microphone|0x8004503a|0x80045054') {
-        Set-Toast "No microphone found" 5 -IsError
-    } else {
-        Set-Toast "Voice error - see Troubleshoot" 5 -IsError
-    }
-}
-
-# Every phrase the recogniser may hear, and what it means.
-function Get-VoicePhrases {
-    $m = [ordered]@{}
-    foreach ($p in @("start break", "start a break", "start my break", "take a break", "break time", "go on break", "going on break", "on break", "lunch break", "start lunch")) { $m[$p] = "break" }
-    foreach ($p in @("stop break", "end break", "end my break", "break over", "back to work", "i am back", "i'm back", "resume work")) { $m[$p] = "endbreak" }
-    foreach ($p in @("clock in", "clock me in", "punch in", "start my day")) { $m[$p] = "clockin" }
-    foreach ($p in @("clock out", "clock me out", "punch out", "end my day")) { $m[$p] = "clockout" }
-    foreach ($p in @("stop timer", "stop the timer", "pause timer", "stop tracking")) { $m[$p] = "stop" }
-    foreach ($p in @("start timer", "start the timer", "resume timer", "start tracking", "resume")) { $m[$p] = "start" }
-    foreach ($p in @("cancel", "never mind", "nothing")) { $m[$p] = "cancel" }
-    $favs = @(Get-Favs)
-    for ($i = 0; $i -lt $favs.Count; $i++) {
-        $n = (([string]$favs[$i].Name) -replace '[^\p{L}\p{N} ]', ' ' -replace '\s+', ' ').Trim().ToLower()
-        if ($n.Length -lt 2 -or $n -match '\d') { continue }     # digits trip up the grammar
-        foreach ($p in @("start $n", "switch to $n")) { if (-not $m.Contains($p)) { $m[$p] = "fav:$i" } }
-    }
-    return $m
-}
-
-function Start-Voice {
-    if (-not $Script:Cfg.VoiceEnabled) { Set-Toast "Voice is off in Settings" 3; return }
-    if (Test-MicBlocked) {
-        Set-Toast "Microphone blocked by Windows" 5 -IsError
-        Show-Balloon "Microphone is off for apps" "Click here, then turn on 'Microphone access' and 'Let desktop apps access your microphone'." "micsettings"
-        return
-    }
-    $eng = Get-VoiceEngine
-    if ($eng -eq "none") {
-        Set-Toast "Windows speech isn't installed" 5 -IsError
-        Show-Balloon "Voice needs Windows speech" "Click here: Speech settings > add your language's speech pack (e.g. English). Then try the mic again." "speechsettings"
-        return
-    }
-    if (Test-VoiceListening) {          # second press: stop listening
-        if ($eng -eq "sapi") { [EhVoice]::Cancel() } else { [EhVoiceRt]::Cancel() }
-        return
-    }
-    $Script:VoiceMap = Get-VoicePhrases
-    $phrases = [string[]]@($Script:VoiceMap.Keys)
-    if ($eng -eq "sapi") { [EhVoice]::Listen($phrases, 5) } else { [EhVoiceRt]::Listen($phrases, 5, $false) }   # OneCore: on a pool thread
-    if ((Get-VoiceState) -eq "error") {
-        $err = if ($eng -eq "sapi") { [EhVoice]::Error } else { [EhVoiceRt]::Error }
-        if ($eng -eq "sapi") { [EhVoice]::Reset() } else { [EhVoiceRt]::Reset() }
-        Show-VoiceProblem $err; return
-    }
-    $Script:VoiceSince = Get-Date
-    Play-Sound "soft"
-    Set-Toast "Listening..." 8
-    Show-FromHide
-    $voiceTimer.Start()
-}
-
-$voiceTimer = New-Object System.Windows.Forms.Timer
-$voiceTimer.Interval = 100
-$voiceTimer.Add_Tick({
-    $eng = $Script:VoiceEngine
-    if ($eng -notin @("sapi", "winrt")) { $this.Stop(); return }
-    $st = Get-VoiceState
-    if ($st -in @("listening", "starting")) {
-        if (((Get-Date) - $Script:VoiceSince).TotalSeconds -gt 15) { if ($eng -eq "sapi") { [EhVoice]::Cancel() } else { [EhVoiceRt]::Cancel() } }   # safety net
-        Render; return
-    }
-    $this.Stop()
-    if ($eng -eq "sapi") {
-        $text = [string][EhVoice]::Text; $conf = [double][EhVoice]::Confidence; $err = [string][EhVoice]::Error; [EhVoice]::Reset()
-    } else {
-        # OneCore grades High / Medium / Low; map to the same 0-1 scale
-        $text = [string][EhVoiceRt]::Text; $err = [string][EhVoiceRt]::Error
-        $grade = ([string][EhVoiceRt]::Status -split "/")[-1]
-        $conf = switch ($grade) { "High" { 0.9 } "Medium" { 0.75 } "Low" { 0.55 } default { 0.0 } }
-        [EhVoiceRt]::Reset()
-    }
-    Render
-    if ($st -eq "error") { Show-VoiceProblem $err; return }
-    if (-not $text) { Set-Toast "Didn't hear a command" 3; return }
-    $cmd = [string]$Script:VoiceMap[$text]
-    # clocking out needs a clearer word than the rest
-    $need = if ($cmd -eq "clockout") { 0.7 } else { 0.5 }
-    if ($conf -lt $need) { Set-Toast "Didn't catch that - try again" 3; Write-Log ("Voice: heard '{0}' at {1:N2}, too unsure" -f $text, $conf); return }
-    Invoke-VoiceCommand $cmd $text
-})
-function Invoke-VoiceCommand([string]$cmd, [string]$heard) {
-    switch -Wildcard ($cmd) {
-        "break" {
-            if ($Script:IsRunning -and (Test-IsBreak $Script:TaskName)) { Set-Toast "Already on a break" 3; return }
-            if (-not $Script:Cfg.BreakTaskId) { Find-BreakTask; Set-Toast "No break task yet - start it once by hand" 5 -IsError; return }
-            Start-Timer $Script:Cfg.BreakTaskId $Script:Cfg.BreakTaskName "" "Break started"
-        }
-        "endbreak" {
-            $w = $Script:LastWork
-            if (-not ($Script:IsRunning -and (Test-IsBreak $Script:TaskName)) -and $Script:IsRunning) { Set-Toast "You're not on a break" 3; return }
-            if ($w -and $w.Id) { Start-Timer $w.Id $w.Name $w.Comment "Back to work" }
-            else { Show-TaskPicker }
-        }
-        "clockin"  { if ($Script:ClockState -eq "in") { Set-Toast "Already clocked in" 3 } else { Clock-In } }
-        "clockout" { if ($Script:ClockState -eq "out") { Set-Toast "Already clocked out" 3 } else { Clock-Out -NoConfirm } }
-        "stop"     { if ($Script:IsRunning) { Stop-Timer } else { Set-Toast "No timer running" 3 } }
-        "start" {
-            if ($Script:IsRunning) { Set-Toast "Timer already running" 3; return }
-            $w = $Script:LastWork
-            if ($w -and $w.Id) { Start-Timer $w.Id $w.Name $w.Comment "Started" } else { Resume-LastTask }
-        }
-        "fav:*"    { Start-Fav ([int]$cmd.Substring(4)) }
-        default    { Set-Toast "OK - nothing done" 2 }
-    }
+        if ($Script:ScreenLocked) { Check-LockStart; Try-LockBreak }
+    } catch { Write-Log "Lock check: $($_.Exception.Message)" }
 }
 
 # The time off counts from the later of: the timer stopping, clocking in.
@@ -2370,6 +2254,8 @@ function Get-FocusLabel {
 
 function Check-Focus {
     if (-not $Script:FocusPhase -or (Get-Date) -lt $Script:FocusEnd) { return }
+    # nobody is there: it ends once the screen is unlocked and the timer is settled
+    if ($Script:ScreenLocked -or $Script:LockResume -or $Script:ActionBusy) { return }
     $auto = [bool]$Script:Cfg.FocusAutoBreak
     if ($Script:FocusPhase -eq "focus") {
         Play-Sound "chime"
@@ -2452,68 +2338,130 @@ function Add-PickedTime {
         } elseif ($pk -and -not $pk.Form.IsDisposed) {
             $pk.Busy = $false
             $pk.Hint.ForeColor = $UI.Danger
-            $pk.Hint.Text = "Everhour said no ($($r.Code)). Check the date isn't locked."
+            $pk.Hint.Text = if ($r -and $r.Code -gt 0) { "Everhour said no ($($r.Code)). Check the date isn't locked." }
+                            else { "No answer. It may be saved: check today's list before you add it again." }
         }
     }
 }
 
 # ===========================================================================
-#  AUTO-UPDATE  (checks GitHub; installs with one click and restarts)
+#  AUTO-UPDATE
+#  Every release comes with assets/release.json: its version, notes and the
+#  SHA-256 of every file, signed with a private key that never leaves the
+#  maintainer's PC. The widget knows only the matching public key. It installs
+#  a download when the signature is right, the version is newer, and every
+#  single file matches its fingerprint - so nobody who gets into the download
+#  site, or the network on the way, can put their own code on a PC.
+#  The version it replaces is kept; if the new one doesn't start properly the
+#  old one is put back by itself (-WatchUpdate, above).
 # ===========================================================================
-$Script:UpdateVersionUrl = "https://raw.githubusercontent.com/Rahul-Undefined/Everhour-Widget/main/version.json"
-$Script:UpdateZipUrl     = "https://github.com/Rahul-Undefined/Everhour-Widget/archive/refs/heads/main.zip"
-$Script:UpdateAvail = $null
+$Script:UpdateBase   = "https://raw.githubusercontent.com/Rahul-Undefined/Everhour-Widget/main/"
+$Script:UpdateZipUrl = "https://github.com/Rahul-Undefined/Everhour-Widget/archive/refs/heads/main.zip"
+$Script:ReleaseFile  = "assets/release.json"
+$Script:ReleaseKeys  = @("<RSAKeyValue><Modulus>vOeLM2Rie7F8EhaI9Dx6qGKGhWqdKR94ApBiYvvdcoQnkNj/Hl22Cp36B1lEU7E9ZfCQQCAmNphqMA1KJ0jn29dgFjrib/b7FV5RPwS2Z3Hgh/K1Xhw3qs0DQJBJqEr2GfEErRFj3+IVNLqygz2rzzfzSsoJjzKz4UBKfjbvafVnOBP4XJn61G66KXbT/Dk1XY/XTy1WWy9j4tXLpfpVldBc0qFw6fswFQUj3r4CjCA4fCZcY7bwcSfXHuk2OQcMcndlbaAjD6eCxJufdaBfJNHgw4jsItOT3ruTuTwJfacfbZY4DmvlwatL/7NcR3efd5cIetbiGx869mSOeo7+iST/zjKS78wAGJ1URj3vgWBju44V7xvMKBU6NwY+ZLR5mc3LGdcdQOek2ZG+N0VZEoTRwIc7xSAavhZ3h62qaoQJVVNjOh+fH8OQo+Vo49rbSHqgHLmu29UOo6MLGP1FbkkwXB8SRzFL7JjXfdQ0IRjSDaJQd0CqYfO9/cy/w3fJ</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>")
+$Script:UpdateAvail  = $null         # @{ Version; Notes; Files; Text }
 $Script:UpdCheckedAt = [DateTime]::MinValue
-$Script:StartedAt = Get-Date
+$Script:UpdBusy      = $false
+$Script:UpdFirstWait = Get-Random -Minimum 30 -Maximum 150      # seconds after start: not every PC at once
+$Script:StartedAt    = Get-Date
+$Script:StartReported = $false
+
+# Signed release text -> its contents, or $null if anything about it is off.
+function Read-Release([string]$text) {
+    try {
+        $env0 = $text | ConvertFrom-Json
+        $data = [Convert]::FromBase64String([string]$env0.payload)
+        $sig  = [Convert]::FromBase64String([string]$env0.signature)
+        $valid = $false
+        foreach ($k in $Script:ReleaseKeys) {
+            $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
+            try {
+                $rsa.PersistKeyInCsp = $false
+                $rsa.FromXmlString($k)
+                if ($rsa.VerifyData($data, $sig, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)) { $valid = $true }
+            } finally { $rsa.Dispose() }
+        }
+        if (-not $valid) { throw "the signature is not valid" }
+        $m = [Text.Encoding]::UTF8.GetString($data) | ConvertFrom-Json
+        if ($m.product -ne "EverhourWidget") { throw "it is for something else" }
+        $files = @($m.files)
+        foreach ($f in $files) {
+            if ([string]$f.p -notmatch '^[A-Za-z0-9 ._/-]+$' -or [string]$f.p -match '\.\.|^/' -or [string]$f.h -notmatch '^[0-9a-f]{64}$') { throw "a file entry is malformed" }
+        }
+        if (-not @($files | Where-Object { $_.p -eq "EverhourWidget.ps1" })) { throw "it lists no widget" }
+        return @{ Version = [string][version]([string]$m.version); Notes = [string]$m.notes; Files = $files; Text = $text }
+    } catch { Write-Log "Release information refused: $($_.Exception.Message)"; return $null }
+}
 
 $Script:UpdWorker = {
-    param($Kind, $VersionUrl, $ZipUrl)
+    param($Kind, $Base, $ReleaseFile, $ZipUrl, $Files)
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
     $res = [pscustomobject]@{ Name = $Kind; Ok = $false; Code = 0; Data = $null; Error = "" }
+    $curl = Join-Path $env:WINDIR "System32\curl.exe"
     try {
         if ($Kind -eq "updcheck") {
             # raw.githubusercontent.com is IPv6-first; on networks where IPv6
             # half-works .NET hangs there while everything else is fine. So:
             # .NET with a short wait, then curl over IPv4, then the GitHub API.
-            $errs = @()
-            try { $res.Data = Invoke-RestMethod -Uri ($VersionUrl + "?t=" + [DateTime]::UtcNow.Ticks) -TimeoutSec 8 -UseBasicParsing } catch { $errs += $_.Exception.Message }
-            if (-not ($res.Data -and $res.Data.version)) {
-                $curl = Join-Path $env:WINDIR "System32\curl.exe"
-                if (Test-Path $curl) {
-                    try {
-                        $txt = (& $curl -4 -s -f -m 15 ($VersionUrl + "?t=" + [DateTime]::UtcNow.Ticks)) -join "`n"
-                        if ($txt) { $res.Data = $txt | ConvertFrom-Json }
-                    } catch { $errs += "curl: " + $_.Exception.Message }
-                }
+            # Whichever answers, the signature decides whether it counts.
+            $url = $Base + $ReleaseFile + "?t=" + [DateTime]::UtcNow.Ticks
+            $errs = @(); $txt = ""
+            try { $txt = [string](Invoke-WebRequest -Uri $url -TimeoutSec 8 -UseBasicParsing).Content } catch { $errs += $_.Exception.Message }
+            if ($txt -notmatch '"payload"' -and (Test-Path $curl)) {
+                try { $txt = (& $curl -4 -s -f --proto "=https" -m 15 $url) -join "`n" } catch { $errs += "curl: " + $_.Exception.Message }
             }
-            if (-not ($res.Data -and $res.Data.version)) {
+            if ($txt -notmatch '"payload"') {
                 try {
-                    $api = $VersionUrl -replace '^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$', 'https://api.github.com/repos/$1/$2/contents/$4?ref=$3'
-                    $res.Data = Invoke-RestMethod -Uri $api -Headers @{ Accept = "application/vnd.github.raw" } -TimeoutSec 15 -UseBasicParsing
+                    $api = ($Base + $ReleaseFile) -replace '^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$', 'https://api.github.com/repos/$1/$2/contents/$4?ref=$3'
+                    $c = (Invoke-WebRequest -Uri $api -Headers @{ Accept = "application/vnd.github.raw" } -TimeoutSec 15 -UseBasicParsing).Content
+                    $txt = if ($c -is [byte[]]) { [Text.Encoding]::UTF8.GetString($c) } else { [string]$c }
                 } catch { $errs += "api: " + $_.Exception.Message }
             }
-            if (-not ($res.Data -and $res.Data.version)) { throw ($errs -join " | ") }
+            if ($txt -notmatch '"payload"') { throw ($errs -join " | ") }
+            $res.Data = $txt
         } else {
             $dir = Join-Path $env:TEMP ("everhour-widget-update-" + [guid]::NewGuid().ToString("N"))
             New-Item -ItemType Directory -Path $dir | Out-Null
+            $res.Data = $dir
             $zip = Join-Path $dir "update.zip"
-            Invoke-WebRequest -Uri $ZipUrl -OutFile $zip -UseBasicParsing -TimeoutSec 180
+            try { Invoke-WebRequest -Uri $ZipUrl -OutFile $zip -UseBasicParsing -TimeoutSec 180 }
+            catch {
+                if (-not (Test-Path $curl)) { throw }
+                & $curl -4 -s -f -L --proto "=https" --proto-redir "=https" -m 240 -o $zip $ZipUrl
+                if ($LASTEXITCODE -ne 0) { throw "download failed (curl $LASTEXITCODE)" }
+            }
+            # Take only the files the signed list names, straight out of the zip,
+            # and only when size and fingerprint are exactly right.
+            Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
             $out = Join-Path $dir "files"
-            Expand-Archive -Path $zip -DestinationPath $out -Force
-            # the repo's own top folder only - never a stray copy deeper inside
-            $top = @(Get-ChildItem $out -Directory)
-            if ($top.Count -ne 1 -or -not (Test-Path (Join-Path $top[0].FullName "EverhourWidget.ps1"))) { throw "the download has no EverhourWidget.ps1 at its top" }
-            $res.Data = $top[0].FullName
+            $sha = [Security.Cryptography.SHA256]::Create()
+            $za = [IO.Compression.ZipFile]::OpenRead($zip)
+            try {
+                $byName = @{}
+                foreach ($en in $za.Entries) { $i = $en.FullName.IndexOf("/"); if ($i -gt 0) { $byName[$en.FullName.Substring($i + 1)] = $en } }
+                foreach ($f in $Files) {
+                    $en = $byName[[string]$f.p]
+                    if (-not $en) { throw "$($f.p) is missing from the download" }
+                    if ($en.Length -ne [long]$f.s) { throw "$($f.p) is not the signed file (size)" }
+                    $ms = New-Object IO.MemoryStream
+                    $st = $en.Open(); try { $st.CopyTo($ms) } finally { $st.Dispose() }
+                    $bytes = $ms.ToArray(); $ms.Dispose()
+                    if ((([BitConverter]::ToString($sha.ComputeHash($bytes))) -replace "-", "").ToLower() -ne [string]$f.h) { throw "$($f.p) is not the signed file (fingerprint)" }
+                    $dst = Join-Path $out (([string]$f.p) -replace "/", "\")
+                    New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
+                    [IO.File]::WriteAllBytes($dst, $bytes)
+                }
+            } finally { $za.Dispose() }
         }
         $res.Ok = $true
     } catch { $res.Error = $_.Exception.Message }
     $res
 }.ToString()
 
-function Start-UpdateJob([string]$kind, [scriptblock]$OnDone) {
+function Start-UpdateJob([string]$kind, $files, [scriptblock]$OnDone) {
     $ps = [powershell]::Create()
     $ps.RunspacePool = $Script:Pool
-    [void]$ps.AddScript($Script:UpdWorker).AddArgument($kind).AddArgument($Script:UpdateVersionUrl).AddArgument($Script:UpdateZipUrl)
+    [void]$ps.AddScript($Script:UpdWorker).AddArgument($kind).AddArgument($Script:UpdateBase).AddArgument($Script:ReleaseFile).AddArgument($Script:UpdateZipUrl).AddArgument($files)
     $h = $ps.BeginInvoke()
     [void]$Script:Jobs.Add([pscustomobject]@{ PS = $ps; Handle = $h; OnDone = $OnDone })
 }
@@ -2523,90 +2471,130 @@ function Check-Update([switch]$Manual) {
     if ($Script:UpdBusy) { return }
     $Script:UpdBusy = $true
     $Script:UpdManual = [bool]$Manual
-    Start-UpdateJob "updcheck" { param($m) On-UpdateCheck $m["updcheck"] }
+    Start-UpdateJob "updcheck" @() { param($m) On-UpdateCheck $m["updcheck"] }
 }
 function On-UpdateCheck($r) {
     $Script:UpdBusy = $false
     $msg = "Couldn't check for updates right now"
-    if ($r -and $r.Ok -and $r.Data -and $r.Data.version) {
-        $remote = $null; try { $remote = [version]([string]$r.Data.version) } catch { }
-        if ($remote -and $remote -gt [version]$Script:Version) {
-            $Script:UpdateAvail = @{ Version = [string]$r.Data.version; Notes = [string]$r.Data.notes }
-            $msg = "Version $remote is ready to install"
+    if ($r -and $r.Ok) {
+        $rel = Read-Release ([string]$r.Data)
+        $skip = ""; try { $skip = ([string](Get-Content $SkipPath -TotalCount 1 -ErrorAction Stop)).Trim() } catch { }
+        if (-not $rel) { $msg = "The update couldn't be verified, so it was left alone" }
+        elseif ([version]$rel.Version -le [version]$Script:Version) {
+            $Script:UpdateAvail = $null
+            $msg = "You have the latest version ($($Script:Version))"
+        } elseif ($rel.Version -eq $skip -and -not $Script:UpdManual) {
+            $Script:UpdateAvail = $null       # had to be undone here once; the next release is tried again
+        } else {
+            $Script:UpdateAvail = $rel
+            $msg = "Version $($rel.Version) is ready to install"
             if (-not $Script:UpdManual) {
                 if ($Script:Cfg.AutoUpdate -and -not (Test-Path (Join-Path $ScriptDir ".git"))) {
                     $Script:AutoInstallPending = $true      # installs itself, no click needed
-                } elseif ($Script:UpdNotified -ne [string]$remote) {
-                    $Script:UpdNotified = [string]$remote
-                    Show-Balloon "Widget update: v$remote" "$($r.Data.notes) Click the Update pill on the widget to install." "update"
+                } elseif ($Script:UpdNotified -ne $rel.Version) {
+                    $Script:UpdNotified = $rel.Version
+                    Show-Balloon "Widget update: v$($rel.Version)" "$($rel.Notes) Click the Update pill on the widget to install." "update"
                 }
             }
             Render
-        } else {
-            $Script:UpdateAvail = $null
-            $msg = "You have the latest version ($($Script:Version))"
         }
     }
     if ($Script:HubOpen -and $Script:Hub.UpdLabel -and -not $Script:Hub.UpdLabel.IsDisposed) { $Script:Hub.UpdLabel.Text = $msg }
 }
 
+# Never restart in the middle of something: a window or dialog open, a request
+# on its way, a locked screen.
+function Test-CanRestart {
+    if ($Script:HubOpen -or $Script:PickerOpen -or $Script:ActionBusy -or $Script:ClockBusy -or $Script:Dragging -or
+        $Script:ScreenLocked -or $Script:LockResume -or $menu.Visible) { return $false }
+    foreach ($f in [System.Windows.Forms.Application]::OpenForms) { if ($f.Modal) { return $false } }
+    return $true
+}
+$Script:UpdHeld = $null      # downloaded, waiting for a good moment
+
 function Install-Update {
     if (Test-Path (Join-Path $ScriptDir ".git")) {
-        Show-Message "Update" "This copy of the widget is a git checkout. Update it with 'git pull' instead, then restart the widget." | Out-Null
+        Show-Message "Update" "This is the development copy. Use tools\release.ps1 there; installed copies update themselves." | Out-Null
         return
     }
-    Set-Toast "Downloading update..." 180
-    Start-UpdateJob "updget" { param($m) On-UpdateDownloaded $m["updget"] }
+    if ($Script:UpdBusy -or -not $Script:UpdateAvail) { return }
+    $Script:UpdBusy = $true
+    Set-Toast "Updating..." 180
+    Start-UpdateJob "updget" $Script:UpdateAvail.Files { param($m) On-UpdateDownloaded $m["updget"] }
 }
 function On-UpdateDownloaded($r) {
-    if (-not ($r -and $r.Ok)) { Set-Toast "Update failed" 6 -IsError; Write-Log "Update download failed: $($r.Error)"; return }
-    $src = [string]$r.Data
-    $errs = $null; $tok = $null
-    [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $src "EverhourWidget.ps1"), [ref]$tok, [ref]$errs)
-    if ($errs.Count -gt 0) { Set-Toast "Update looks broken - skipped" 6 -IsError; Write-Log "Update skipped: downloaded script has $($errs.Count) parse errors"; Remove-UpdateTemp $src; return }
-    # the download must really be newer than what runs now (no silent downgrade)
-    $dv = $null
-    try { $vm = Select-String -Path (Join-Path $src "EverhourWidget.ps1") -Pattern '^\$Script:Version = "([\d.]+)"' | Select-Object -First 1; $dv = [version]$vm.Matches[0].Groups[1].Value } catch { }
-    if (-not $dv -or $dv -le [version]$Script:Version) {
-        Set-Toast "Update skipped" 6 -IsError; Write-Log "Update skipped: downloaded version '$dv' is not newer than $($Script:Version)"; Remove-UpdateTemp $src; return
-    }
+    if ($r -and $r.Ok -and -not (Test-CanRestart)) { $Script:UpdHeld = $r; Set-Toast "" 0; return }
+    $Script:UpdHeld = $null
+    $Script:UpdBusy = $false
+    $dir = if ($r) { [string]$r.Data } else { "" }
+    $rel = $Script:UpdateAvail
     try {
-        $ok = Copy-AppFiles $src $ScriptDir
-        Get-ChildItem $ScriptDir -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
-        if (-not $ok) { throw "the widget script couldn't be replaced" }
-    } catch { Set-Toast "Update failed" 6 -IsError; Write-Log "Update copy failed: $($_.Exception.Message)"; Remove-UpdateTemp $src; return }
-    Write-Log "Updated from $($Script:Version) to $($Script:UpdateAvail.Version)"
-    Remove-UpdateTemp $src
-    Restart-Widget
+        if (-not ($r -and $r.Ok)) { throw "download: $($r.Error)" }
+        $src = Join-Path $dir "files"
+        $new = Join-Path $src "EverhourWidget.ps1"
+        $errs = $null; $tok = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($new, [ref]$tok, [ref]$errs)
+        if ($errs.Count -gt 0) { throw "the new script has $($errs.Count) errors" }
+        $vm = Select-String -Path $new -Pattern '^\$Script:Version = "([\d.]+)"' | Select-Object -First 1
+        if (-not $vm -or $vm.Matches[0].Groups[1].Value -ne $rel.Version) { throw "the new script is not version $($rel.Version)" }
+        $kept = Save-PreviousCopy
+        # the widget itself last, so an interrupted copy still leaves a working one
+        foreach ($f in @($rel.Files | Sort-Object { $_.p -eq "EverhourWidget.ps1" })) {
+            $rp = ([string]$f.p) -replace "/", "\"
+            $dst = Join-Path $ScriptDir $rp
+            New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
+            if (-not (Copy-IfChanged (Join-Path $src $rp) $dst) -and $rp -eq "EverhourWidget.ps1") { throw "the widget file couldn't be replaced" }
+        }
+        [IO.File]::WriteAllText((Join-Path $ScriptDir ($Script:ReleaseFile -replace "/", "\")), $rel.Text)
+        Write-Log "Updated from $($Script:Version) to $($rel.Version)"
+        Remove-UpdateTemp $dir
+        Remove-Item $StartedPath -Force -ErrorAction SilentlyContinue
+        Restart-Widget
+        if ($kept) { Start-Hidden (Join-Path $PreviousDir "EverhourWidget.ps1") "-WatchUpdate $($rel.Version)" }
+    } catch {
+        Set-Toast "Update postponed" 6 -IsError
+        Write-Log "Update not installed: $($_.Exception.Message)"
+        if ($dir) { Remove-UpdateTemp $dir }
+        # often just a release still spreading to the download servers: look again in half an hour
+        $Script:UpdCheckedAt = (Get-Date).AddHours(-5.5)
+    }
+}
+# The installed copy as it is now, next to it: what -WatchUpdate goes back to.
+function Save-PreviousCopy {
+    if ($ScriptDir -ne $InstallDir) { return $false }
+    try {
+        if (Test-Path $PreviousDir) { Remove-Item $PreviousDir -Recurse -Force -ErrorAction Stop }
+        Copy-Item $InstallDir $PreviousDir -Recurse -Force -ErrorAction Stop
+        return $true
+    } catch { Write-Log "Previous version not kept: $($_.Exception.Message)"; return $false }
 }
 # the downloaded zip and its unpacked files (about 5 MB) - gone once used
 function Remove-UpdateTemp([string]$src) {
     try {
-        $dir = $src
+        $dir = (Get-Item $src -ErrorAction Stop).FullName
         while ($dir -and (Split-Path $dir -Leaf) -notlike "everhour-widget-update-*") { $dir = Split-Path $dir -Parent }
         $tempDir = (Get-Item $env:TEMP).FullName      # long form: %TEMP% may be an 8.3 short path
         if ($dir -and (Split-Path $dir -Parent) -eq $tempDir) { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
     } catch { }
 }
-# leftovers from earlier versions, which never cleaned up
+# leftovers from interrupted updates, and the launch files of v5 - v9.7
 function Clear-OldUpdateTemp {
     try {
-        Get-ChildItem $env:TEMP -Directory -Filter "everhour-widget-update-*" -ErrorAction SilentlyContinue |
+        Get-ChildItem $env:TEMP -Filter "everhour-widget-*" -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-1) } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     } catch { }
 }
-# Launchers written to %TEMP% get a fresh name each time; old ones are swept.
-function New-TempLauncher([string]$prefix) {
-    Get-ChildItem $env:TEMP -Filter "everhour-widget-*.vbs" -ErrorAction SilentlyContinue |
-        Where-Object { $_.LastWriteTime -lt (Get-Date).AddMinutes(-5) } | Remove-Item -Force -ErrorAction SilentlyContinue
-    return (Join-Path $env:TEMP ("everhour-widget-$prefix-" + [guid]::NewGuid().ToString("N") + ".vbs"))
-}
 function Restart-Widget {
-    $tmp = New-TempLauncher "restart"
-    (Get-LauncherVbs $ScriptPath) | Set-Content -Path $tmp -Encoding ASCII
     try { $Script:Mutex.ReleaseMutex() } catch { }
-    Start-Process wscript.exe -ArgumentList "`"$tmp`""
+    Start-Hidden $ScriptPath
     $form.Close()
+}
+# Once a version has been up and drawing for a few seconds it says so, which
+# ends the watch over an update.
+function Report-Start([switch]$Closing) {
+    if ($Script:StartReported -or -not $Script:RenderOk -or (-not $Closing -and ((Get-Date) - $Script:StartedAt).TotalSeconds -lt 8)) { return }
+    $Script:StartReported = $true
+    try { [pscustomobject]@{ version = $Script:Version; at = (Get-Date).ToString("o") } | ConvertTo-Json -Compress | Set-Content $StartedPath -Encoding UTF8 } catch { }
 }
 
 # ===========================================================================
@@ -2936,6 +2924,14 @@ $Script:Frame        = $null
 $Script:Mode         = "idle"
 $Script:Pal          = $null
 $Script:DotCache     = @{}
+$Script:ListLayer    = $null       # the drawn list + buttons, reused between frames
+$Script:ListLayerKey = ""
+$Script:ListLayerHits = @()
+$Script:BgLayer      = $null       # the card behind it: shadow, gradient, glow, border
+$Script:BgLayerKey   = ""
+$Script:PointerOver  = $false
+$Script:PushFails    = 0
+$Script:RenderOk     = $false
 
 $form                 = New-Object System.Windows.Forms.Form
 $form.Text            = "Everhour Widget"
@@ -3116,6 +3112,7 @@ function Apply-Theme {
         Error  = ToColor $c.ErrorColor
     }
     foreach ($old in $Script:F.Values) { try { $old.Dispose() } catch { } }
+    $Script:ListLayerKey = ""; $Script:FavLayout = $null
     $fam = [string]$c.FontFamily
     $tfam = if ([string]::IsNullOrWhiteSpace($c.TimerFontFamily)) { $fam } else { [string]$c.TimerFontFamily }
     $sz = $Script:TextSizes[[string]$c.TextSize]
@@ -3160,7 +3157,14 @@ function Get-CollapsedFrameHeight {
 
 function Render {
     if (-not $Script:Ready) { return }
-    try { Render-Core } catch { Write-Log "Render failed: $($_.Exception.Message) @ $($_.InvocationInfo.ScriptLineNumber)" }
+    try { Render-Core; $Script:RenderOk = $true }
+    catch {
+        $Script:RenderOk = $false
+        if (-not $Script:RenderLogAt -or ((Get-Date) - $Script:RenderLogAt).TotalMinutes -ge 5) {      # not once per frame
+            $Script:RenderLogAt = Get-Date
+            Write-Log "Render failed: $($_.Exception.Message) @ $($_.InvocationInfo.ScriptLineNumber)"
+        }
+    }
 }
 
 function Render-Core {
@@ -3626,6 +3630,16 @@ function Build-Frame($Pal, [string]$Mode) {
 
     $pulse = 0.5 + 0.5 * [Math]::Sin($at * 2 * [Math]::PI / $(if ($Mode -eq "overbreak") { 1.1 } else { 3.2 }))
 
+    # Shadow, gradient, glow and border: drawn on their own picture and reused.
+    # They drift slowly, so a few redraws a second look the same as every frame.
+    $bgRate = switch ($Mode) { "overbreak" { 6 } "stopped" { 3 } "break" { 3 } default { 1 } }
+    $bgKey = "$bw|$bh|$R|$Mode|$($cfg.Opacity)|$($Script:Layered)|$($Pal.Bg1.ToArgb())|$($Pal.Bg2.ToArgb())|$($Pal.Glow.ToArgb())|$([Math]::Floor($at * $bgRate))"
+    if (-not $Script:BgLayer -or $Script:BgLayerKey -cne $bgKey) {
+    $gFrame = $g
+    $layer = New-Object System.Drawing.Bitmap($bw, $bh, [System.Drawing.Imaging.PixelFormat]::Format32bppPArgb)
+    $g = [System.Drawing.Graphics]::FromImage($layer)
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+
     # ---------- soft shadow ----------
     $card = New-RoundPath $M $M ($W - 1) ($H - 1) $R
     if ($M -gt 0) {
@@ -3666,6 +3680,11 @@ function Build-Frame($Pal, [string]$Mode) {
     if ($Mode -eq "stopped" -or $Mode -eq "overbreak") { $edge = A $Pal.Glow ([int](70 + 110 * $pulse)); $ew = [single]1.5 }
     $pen = New-Object System.Drawing.Pen($edge, $ew); $g.DrawPath($pen, $card); $pen.Dispose()
     $card.Dispose()
+    $g.Dispose(); $g = $gFrame
+    if ($Script:BgLayer) { $Script:BgLayer.Dispose() }
+    $Script:BgLayer = $layer; $Script:BgLayerKey = $bgKey
+    }
+    $g.DrawImageUnscaled($Script:BgLayer, 0, 0)
 
     $g.TranslateTransform($M, $M)
 
@@ -3708,22 +3727,20 @@ function Build-Frame($Pal, [string]$Mode) {
     }
     Add-Hit "toggle" ($btnX + $M) ($btnY + $M) $btnD $btnD
 
-    # ---------- quick controls: mic + privacy eye in one pill ----------
+    # ---------- quick controls: comment + privacy eye in one pill ----------
     # Grouped in a soft capsule inside the content area - well clear of the
     # edge lights - so they read as one small control, not loose glyphs.
     # Large / Square: in the top row, left of the round button.
     # Wide: at the right end of the task line.
     $slots = @()
     if ($Script:IsRunning) { $slots += "note" }        # comment on the running entry
-    if ($cfg.VoiceEnabled) { $slots += "mic" }
     $slots += "eye"
     $slotW = [single](Px 26); $pillH = [single](Px 22); $pPad = [single](Px 2)
     $pillW = $slots.Count * $slotW + 2 * $pPad
     if ($square) { $pillR = $btnX - (Px 8); $pcy = $btnY + $btnD / 2 }
     else { $pillR = $line1[0] + $line1[2]; $pcy = $line1[1] + $hT / 2 }
     $pillX = $pillR - $pillW; $pillY = $pcy - $pillH / 2
-    $listening = ($cfg.VoiceEnabled -and $Script:VoiceSince -gt [DateTime]::MinValue -and (Test-VoiceListening))
-    Fill-Round $g (A $Pal.Muted $(if ($listening) { 60 } else { 34 })) $pillX $pillY $pillW $pillH ($pillH / 2)
+    Fill-Round $g (A $Pal.Muted 34) $pillX $pillY $pillW $pillH ($pillH / 2)
     $es = [single](Px 7)
     for ($si = 0; $si -lt $slots.Count; $si++) {
         $nm = $slots[$si]
@@ -3733,21 +3750,13 @@ function Build-Frame($Pal, [string]$Mode) {
             $dp = New-Object System.Drawing.Pen((A $Pal.Muted 60), 1)
             $g.DrawLine($dp, ($sx - $slotW / 2), ($pillY + (Px 6)), ($sx - $slotW / 2), ($pillY + $pillH - (Px 6))); $dp.Dispose()
         }
-        if ($nm -eq "mic" -and $listening) {
-            $lp = 0.5 + 0.5 * [Math]::Sin(((Get-Date) - $Script:VoiceSince).TotalSeconds * 2 * [Math]::PI / 1.1)
-            Fill-Circle $g (A $Pal.Accent ([int](70 + 80 * $lp))) $sx $pcy ($pillH / 2 + (Px 2) * $lp)
-            Fill-Circle $g $Pal.Accent $sx $pcy ($pillH / 2 - (Px 2))
-            Draw-Mic $g $Pal.Bg1 $sx $pcy $es
-        } else {
-            if ($hov) { Fill-Circle $g (A $Pal.Muted 80) $sx $pcy ($pillH / 2 - (Px 2)) }
-            $ic = if ($nm -eq "eye" -and $cfg.PrivacyMode) { $Pal.Accent } elseif ($hov) { $Pal.Time } else { $Pal.Task }
-            if ($nm -eq "note") {
-                # filled bubble = this entry already has a comment
-                $has = -not [string]::IsNullOrWhiteSpace([string]$Script:TimerComment)
-                Draw-Bubble $g $(if ($has -and -not $hov) { $Pal.Accent } else { $ic }) $sx $pcy $es $has
-            }
-            elseif ($nm -eq "mic") { Draw-Mic $g $ic $sx $pcy $es } else { Draw-Eye $g $ic $sx $pcy $es ([bool]$cfg.PrivacyMode) }
-        }
+        if ($hov) { Fill-Circle $g (A $Pal.Muted 80) $sx $pcy ($pillH / 2 - (Px 2)) }
+        $ic = if ($nm -eq "eye" -and $cfg.PrivacyMode) { $Pal.Accent } elseif ($hov) { $Pal.Time } else { $Pal.Task }
+        if ($nm -eq "note") {
+            # filled bubble = this entry already has a comment
+            $has = -not [string]::IsNullOrWhiteSpace([string]$Script:TimerComment)
+            Draw-Bubble $g $(if ($has -and -not $hov) { $Pal.Accent } else { $ic }) $sx $pcy $es $has
+        } else { Draw-Eye $g $ic $sx $pcy $es ([bool]$cfg.PrivacyMode) }
         Add-Hit $nm ($sx - $slotW / 2 + $M) ($pillY + $M) $slotW $pillH
     }
     if ($square) { $capsRect[2] = [single][Math]::Max(0, $pillX - (Px 8) - $capsRect[0]) }
@@ -3773,7 +3782,6 @@ function Build-Frame($Pal, [string]$Mode) {
         $l1 = if ($cm.Trim()) { "Comment: " + $(if ($cfg.PrivacyMode) { Hide-Name $cm } else { $cm }) } else { "Add a comment to this entry" }
         $l1C = $Pal.Accent
     }
-    elseif ($Script:Hover -eq "mic") { $l1 = "Voice - say start break, clock out..."; $l1C = $Pal.Accent }
     elseif ($Script:Hover -eq "eye") { $l1 = if ($cfg.PrivacyMode) { "Show names and times" } else { "Hide names and times" }; $l1C = $Pal.Accent }
     elseif ($hovBtn -and $Script:IsRunning) { $l1 = "Stop timer"; $l1C = $Pal.Accent }
     elseif ($hovBtn -and $Mode -eq "clockedout") { $l1 = "Clock in"; $l1C = $Pal.Accent }
@@ -3938,8 +3946,8 @@ function Build-Frame($Pal, [string]$Mode) {
                 $off = ($at * (Px 18)) % (Px 8)
                 for ($sx = $bx - (Px 8) + $off; $sx -lt $bx + $fw; $sx += (Px 8)) { $g.DrawLine($spen, $sx, ($barY + $bhgt), ($sx + (Px 4)), $barY) }
                 $spen.Dispose(); $g.ResetClip(); $clipP.Dispose()
-            } elseif ($Script:Cfg.Animations -and ($Mode -eq "work" -or $Mode -eq "break")) {
-                # shimmer sliding along the filled part
+            } elseif ($Script:PointerOver -and $Script:Cfg.Animations -and ($Mode -eq "work" -or $Mode -eq "break")) {
+                # shimmer sliding along the filled part, while the pointer is here
                 $sh = ($at % 2.6) / 2.6
                 $sx = $bx - (Px 40) + ($fw + (Px 80)) * $sh
                 $clipP = New-RoundPath $bx $barY $fw $bhgt ($bhgt / 2)
@@ -3956,7 +3964,28 @@ function Build-Frame($Pal, [string]$Mode) {
     }
 
     # ---------- expanded: today's breakdown, week, buttons ----------
+    # The costliest part to draw and it changes about once a minute, so it is
+    # kept as a ready picture and redrawn only when something in it changed.
+    $listKey = ""
     if ($expanded) {
+        $kb = New-Object System.Text.StringBuilder
+        [void]$kb.Append("$bw|$bh|$expStart|$open|$scroll|$($listAll.Count)|$($Script:Hover)|$($cfg.PrivacyMode)|$Mode|$square|$clockBtn|$($Script:ClockState)|$($Script:IsRunning)|$($Script:TaskId)|$($Script:RecordsLoaded)|$($Script:WeekLoaded)|$hasToday|$(Format-Short $today)|$(Format-Short (Get-WeekTotal))")
+        foreach ($k in @("Bg1", "Accent", "Task", "Time", "Muted")) { [void]$kb.Append("|" + $Pal[$k].ToArgb()) }
+        $kMax = if ($listAll.Count) { [Math]::Max(1, $listAll[0].Sec) } else { 1 }
+        for ($r = $scroll; $r -lt $scroll + $vis; $r++) { $row = $listAll[$r]; [void]$kb.Append("|$($row.Id):$($row.Name):$(Format-Short $row.Sec):$([int](200 * $row.Sec / $kMax)):$($row.Running)") }
+        if ($favL) { foreach ($it in $favL.Items) { [void]$kb.Append("|$($it.Id):$($it.Name)") } }
+        $listKey = $kb.ToString()
+    }
+    if ($expanded -and $Script:ListLayer -and $Script:ListLayerKey -ceq $listKey) {
+        $g.DrawImageUnscaled($Script:ListLayer, -$M, -$M)
+        $Script:Hits += $Script:ListLayerHits
+    } elseif ($expanded) {
+        $gFrame = $g; $hitsBefore = $Script:Hits; $Script:Hits = @()
+        $layer = New-Object System.Drawing.Bitmap($bw, $bh, [System.Drawing.Imaging.PixelFormat]::Format32bppPArgb)
+        $g = [System.Drawing.Graphics]::FromImage($layer)
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+        $g.TranslateTransform($M, $M)
         $ey = $expStart + (Px 12)
         $lp = New-Object System.Drawing.Pen((A $Pal.Muted 70), 1)
         $g.DrawLine($lp, $P, $ey, ($W - $P), $ey); $lp.Dispose()
@@ -4087,6 +4116,11 @@ function Build-Frame($Pal, [string]$Mode) {
             }
             Add-Hit $labels[$i].Name ($bx + $M) ($ey + $M) $bW $btnH
         }
+        $g.Dispose(); $g = $gFrame
+        if ($Script:ListLayer) { $Script:ListLayer.Dispose() }
+        $Script:ListLayer = $layer; $Script:ListLayerKey = $listKey; $Script:ListLayerHits = $Script:Hits
+        $g.DrawImageUnscaled($layer, -$M, -$M)
+        $Script:Hits = @($hitsBefore) + @($Script:ListLayerHits)
     }
 
     $g.Dispose()
@@ -4119,16 +4153,6 @@ function Draw-Bubble($g, $color, [single]$cx, [single]$cy, [single]$s, [bool]$fi
     }
     $pen.Dispose(); $p.Dispose()
 }
-function Draw-Mic($g, $color, [single]$cx, [single]$cy, [single]$s) {
-    $pen = New-Object System.Drawing.Pen($color, [single][Math]::Max(1.3, $s * 0.16))
-    $pen.StartCap = "Round"; $pen.EndCap = "Round"
-    $cw = $s * 0.62; $ch = $s * 1.05
-    $cap = New-RoundPath ($cx - $cw / 2) ($cy - $s * 0.95) $cw $ch ($cw / 2)
-    $b = New-Object System.Drawing.SolidBrush($color); $g.FillPath($b, $cap); $b.Dispose(); $cap.Dispose()
-    $g.DrawArc($pen, ($cx - $s * 0.62), ($cy - $s * 0.55), ($s * 1.24), ($s * 1.05), 0, 180)
-    $g.DrawLine($pen, $cx, ($cy + $s * 0.5), $cx, ($cy + $s * 0.85))
-    $pen.Dispose()
-}
 function Draw-Gear($g, $color, [single]$cx, [single]$cy, [single]$s) {
     $pen = New-Object System.Drawing.Pen($color, [single][Math]::Max(1.4, $s * 0.42))
     $pen.StartCap = "Round"; $pen.EndCap = "Round"
@@ -4154,6 +4178,8 @@ function Draw-Eye($g, $color, [single]$cx, [single]$cy, [single]$s, [bool]$close
 function Get-FavLayout([single]$W, [single]$P) {
     $favs = @(Get-Favs)
     if ($favs.Count -eq 0) { return $null }
+    $fk = "$W|$P|$($Script:Cfg.PrivacyMode)|" + (@($favs | ForEach-Object { "$($_.Id):$($_.Name)" }) -join "|")
+    if ($Script:FavLayout -and $Script:FavLayoutKey -ceq $fk) { return $Script:FavLayout }
     $ch = [single](Px 26); $gap = [single](Px 6); $maxW = $W - 2 * $P
     $x = [single]0; $y = [single]0; $items = @()
     for ($i = 0; $i -lt $favs.Count; $i++) {
@@ -4163,7 +4189,8 @@ function Get-FavLayout([single]$W, [single]$P) {
         $items += [pscustomobject]@{ I = $i; Id = [string]$favs[$i].Id; Name = $nm; X = $x; Y = $y; W = $tw }
         $x += $tw + $gap
     }
-    return @{ Items = $items; H = $y + $ch; Ch = $ch }
+    $Script:FavLayout = @{ Items = $items; H = $y + $ch; Ch = $ch }; $Script:FavLayoutKey = $fk
+    return $Script:FavLayout
 }
 
 function Get-Anchor {
@@ -4190,7 +4217,9 @@ function Push-Frame($bmp, [double]$slide = 0) {
         $ok = $false
         try { $ok = [EhWin]::PushLayered($form.Handle, $bmp, $px, $py) } catch { }
         $bmp.Dispose()
-        if (-not $ok) { Switch-ToBasicWindow }
+        # Windows refuses now and then (screen just locked, display changing);
+        # only a window that never works is worth the plain look
+        if ($ok) { $Script:PushFails = 0 } elseif (++$Script:PushFails -ge 20) { Switch-ToBasicWindow }
         return
     }
     if ($Script:Frame) { $Script:Frame.Dispose() }
@@ -4257,15 +4286,55 @@ function Set-Expanded([bool]$on) {
 
 # ===========================================================================
 #  ANIMATION CLOCK
-#  30 fps while sliding or changing colour, 20 fps for the red / break
-#  effects, 10 fps for the calm "work" look. Everything is time-based, so
-#  motion stays even if a frame is late. Nothing extra when animations are
-#  off (the 1-second clock redraws then).
+#  Drawing costs battery, so frames come only as fast as they are worth:
+#  30 fps while sliding or changing colour, 15 with the pointer on the widget,
+#  8 - 10 for the red / break effects, 5 for the calm "work" look (its dots
+#  move once a second anyway). One a second when nobody can be watching -
+#  other windows cover the widget, or no key or mouse for two minutes - and
+#  none at all while the screen is locked. A third fewer on battery.
+#  Everything is time-based, so motion stays even whatever the rate. Nothing
+#  extra when animations are off (the 1-second clock redraws then).
 # ===========================================================================
 $Script:LastAnimAt = 0.0
+$Script:WatchedAt  = -10.0      # when "can anyone see it?" was last looked up
+$Script:Watched    = $true
+$Script:OnBattery  = $false
+$Script:PowerAt    = -60.0
+
+function Test-Watched([double]$now) {
+    if ($now - $Script:WatchedAt -lt 0.5) { return $Script:Watched }
+    $Script:WatchedAt = $now
+    $Script:Watched = $true
+    if ($Script:HasWinApi) {
+        try {
+            if ([EhWin]::IdleSeconds() -gt 120) { $Script:Watched = $false }
+            elseif ($Script:HideP -lt 0.999) { $b = $form.Bounds; $Script:Watched = [EhWin]::OnShow($form.Handle, $b.X, $b.Y, $b.Width, $b.Height) }
+        } catch { }
+    }
+    return $Script:Watched
+}
+
+function Get-FrameInterval([double]$now) {
+    if (($Script:HideP -gt 0 -and $Script:HideP -lt 1) -or -not $Script:PalSettled) { return 33 }
+    if (-not (Test-Watched $now)) { return 1000 }
+    $busy = $Script:Mode -in @("stopped", "overbreak", "break")
+    $ms = if ($Script:HideP -ge 1) { if ($busy) { 125 } else { 500 } }
+          elseif ($Script:PointerOver) { 66 }
+          elseif ($Script:Mode -eq "overbreak") { 100 }
+          elseif ($busy) { 125 }
+          else { 200 }
+    if ($now - $Script:PowerAt -gt 30) {
+        $Script:PowerAt = $now
+        try { $Script:OnBattery = ([System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus -eq "Offline") } catch { }
+    }
+    if ($Script:OnBattery) { $ms = [int]($ms * 1.5) }
+    return $ms
+}
+
 $animTimer = New-Object System.Windows.Forms.Timer
 $animTimer.Interval = 50
 $animTimer.Add_Tick({
+    if ($Script:ScreenLocked) { if ($animTimer.Interval -ne 1000) { $animTimer.Interval = 1000 }; return }
     $now = $Script:Clock.Elapsed.TotalSeconds
     $dt = [Math]::Min(0.1, [Math]::Max(0.0, $now - $Script:LastAnimAt))
     $Script:LastAnimAt = $now
@@ -4274,13 +4343,10 @@ $animTimer.Add_Tick({
         if ($Script:HideTarget -eq 1) { $Script:HideP = [Math]::Min(1.0, $Script:HideP + $step) }
         else { $Script:HideP = [Math]::Max(0.0, $Script:HideP - $step) }
     }
+    try { $Script:PointerOver = $form.Bounds.Contains([System.Windows.Forms.Cursor]::Position) } catch { $Script:PointerOver = $false }
     Update-ModeAndPalette
     if (-not $Script:Dragging) { Render }
-    $sliding = ($Script:HideP -gt 0 -and $Script:HideP -lt 1)
-    $want = if ($sliding -or -not $Script:PalSettled) { 33 }
-            elseif ($Script:HideP -ge 1) { 80 }
-            elseif ($Script:Mode -in @("stopped", "overbreak", "break")) { 50 }
-            else { 100 }
+    $want = Get-FrameInterval $now
     if ($animTimer.Interval -ne $want) { $animTimer.Interval = $want }
 })
 function Update-AnimTimer {
@@ -4297,6 +4363,9 @@ function Update-AnimTimer {
 # ===========================================================================
 $Script:TextSizes = [ordered]@{ "S" = @{ Time = 15; Task = 8.5 }; "M" = @{ Time = 18; Task = 9 }; "L" = @{ Time = 22; Task = 10.5 } }
 $Script:SetupPages = @("welcome", "connect", "theme", "shape", "font", "size", "workday", "breaks", "target", "finish")
+# a team package has the answers already: only your own token is asked for
+if ($Script:Team) { $Script:SetupPages = if ($Script:Team.AskLook) { @("welcome", "connect", "theme", "shape", "finish") } else { @("welcome", "connect", "finish") } }
+function Get-PageAfter([string]$page) { return $Script:SetupPages[[array]::IndexOf($Script:SetupPages, $page) + 1] }
 $Script:HubW = 400
 
 function Set-Cfg([string]$key, $value) {
@@ -4311,7 +4380,7 @@ function Toggle-Cfg([string]$key) {
         return
     }
     Set-Cfg $key (-not [bool]$Script:Cfg[$key])
-    if ($key -eq "HotkeyEnabled" -or $key -eq "VoiceEnabled") { Register-Hotkey }
+    if ($key -eq "HotkeyEnabled") { Register-Hotkey }
     if ($key -eq "AutoHide" -and -not $Script:Cfg.AutoHide) { Show-FromHide }
     if ($key -eq "ClockInOut") { $Script:ClockAt = [DateTime]::MinValue; if ($Script:Cfg.ClockInOut) { Request-Poll -Force } else { Render } }
 }
@@ -4756,7 +4825,10 @@ function Add-Hero($p, [string]$title, [string]$sub, [int]$y = 4) {
 }
 
 function Build-Page-welcome($p) {
-    $y = Add-Hero $p "Let's set up your Everhour widget" "A few quick questions - each answer saves on its own, and you can change anything later."
+    $y = if ($Script:Team) {
+        $tn = if ($Script:Team.Name) { $Script:Team.Name } else { "your team" }
+        Add-Hero $p "Your Everhour widget, ready for $tn" "Work hours, breaks and meetings are already set. You only connect your own Everhour account."
+    } else { Add-Hero $p "Let's set up your Everhour widget" "A few quick questions - each answer saves on its own, and you can change anything later." }
     [void](Add-HubCtrl $p (New-PreviewStage 24 $y 352 210 @("work", "break", "overbreak", "stopped")))
     $y += 222
     $pts = @("Turns red the moment no timer is running", "Warns you when breaks run past your limit", "Hidden from screen sharing, so only you see it")
@@ -5027,41 +5099,44 @@ function Build-Page-focusbreaks($p) {
 #  (assets\tour). r = the highlighted area [x, y, w, h] in the picture's pixels.
 # ---------------------------------------------------------------------------
 $Script:TourScenes = @(
-    @{ ch = "Get started"; img = "hub-setup-welcome"; r = @(325, 752, 145, 50); t = "Install it"; d = "Double-click Install Everhour Widget.vbs. A short setup opens; press Get started." }
+    @{ ch = "Get started"; img = "hub-setup-welcome"; r = @(325, 752, 145, 50); t = "Install it"; d = "Unzip the package and double-click Install Everhour Widget. A short setup opens; press Get started." }
     @{ ch = "Get started"; img = "hub-setup-connect"; r = @(30, 188, 440, 205); t = "Find your API token"; d = "In Everhour: your name (bottom-left), My Profile, Application Access, then copy the API Token." }
     @{ ch = "Get started"; img = "hub-setup-connect"; r = @(30, 398, 440, 48); t = "Paste and connect"; d = "Paste the token and press Connect. If it's on your clipboard, it fills in by itself." }
-    @{ ch = "Get started"; img = "hub-setup-theme"; r = @(30, 160, 440, 190); t = "Make it yours"; d = "Pick a theme, shape, font, text size, work hours, breaks and daily target. Each answer saves at once." }
+    @{ ch = "Get started"; img = "hub-setup-theme"; r = @(30, 160, 440, 190); t = "Make it yours"; d = "Theme, shape, font, work hours, breaks and target. With a company package these are already set." }
     @{ ch = "Get started"; img = "hub-setup-finish"; r = @(30, 318, 440, 66); t = "Start tracking"; d = "Press Start tracking. From now on the widget starts with Windows by itself." }
-    @{ ch = "The widget"; img = "large-running"; r = @(316, 57, 56, 56); t = "Start and stop"; d = "The round button starts or stops the timer. When nothing runs, it resumes your last task." }
-    @{ ch = "The widget"; img = "large-running"; r = @(56, 108, 262, 100); t = "What you're tracking"; d = "The running task and its timer." }
-    @{ ch = "The widget"; img = "large-running"; r = @(56, 184, 316, 48); t = "Today's progress"; d = "Time tracked today, filling up towards your daily target." }
-    @{ ch = "The widget"; img = "large-running"; r = @(44, 44, 342, 606); t = "Edge lights"; d = "The dots round the border complete one lap every minute, on tasks and on breaks." }
-    @{ ch = "Today and This week"; img = "large-running"; r = @(56, 254, 320, 178); t = "Today"; d = "Every task you tracked today. Double-click one to start it again; scroll for more." }
-    @{ ch = "Today and This week"; img = "large-week-scrolled"; r = @(56, 286, 330, 214); t = "This week"; d = "Click This week for the whole week. Only one list is open at a time." }
-    @{ ch = "Today and This week"; img = "large-groups-closed"; r = @(56, 252, 320, 72); t = "Close both"; d = "Click a heading to close its list; the widget gets shorter." }
-    @{ ch = "Start, stop, switch"; img = "large-running"; r = @(56, 474, 320, 112); t = "Quick switch"; d = "Your favourite tasks, one click to start. Pin up to five with the star in the task picker." }
-    @{ ch = "Start, stop, switch"; img = "large-running"; r = @(56, 594, 320, 46); t = "Switch, Stop, Settings"; d = "Switch opens the task picker: recent tasks, live search and a note." }
+    @{ ch = "The widget"; img = "large-running"; r = @(358, 63, 42, 42); t = "Start and stop"; d = "The round button starts or stops the timer. When nothing runs, it resumes your last task." }
+    @{ ch = "The widget"; img = "large-running"; r = @(57, 112, 270, 62); t = "The task's whole day"; d = "The big timer counts everything you did on this task today, the same total Everhour shows." }
+    @{ ch = "The widget"; img = "large-running"; r = @(262, 174, 146, 20); t = "This session"; d = "Came back to a task? Session shows only the time since you started it again." }
+    @{ ch = "The widget"; img = "large-running"; r = @(57, 174, 350, 40); t = "Today's progress"; d = "All of today's time, filling up towards your daily target." }
+    @{ ch = "The widget"; img = "large-running"; r = @(282, 70, 32, 28); t = "Comment"; d = "The bubble adds a comment to what you're doing; it appears in Everhour. Filled means there is one." }
+    @{ ch = "The widget"; img = "large-running"; r = @(44, 44, 377, 566); t = "Edge lights"; d = "The dots round the border complete one lap every minute, on tasks and on breaks." }
+    @{ ch = "Today and This week"; img = "large-running"; r = @(57, 232, 350, 162); t = "Today"; d = "Every task you tracked today. Double-click one to start it again; scroll for more." }
+    @{ ch = "Today and This week"; img = "large-week-scrolled"; r = @(57, 266, 358, 196); t = "This week"; d = "Click This week for the whole week. Only one list is open at a time." }
+    @{ ch = "Today and This week"; img = "large-groups-closed"; r = @(57, 232, 350, 68); t = "Close both"; d = "Click a heading to close its list; the widget gets shorter." }
+    @{ ch = "Start, stop, switch"; img = "large-running"; r = @(57, 440, 350, 98); t = "Quick switch"; d = "Your favourite tasks, one click to start. Pin up to five with the star in the task picker." }
+    @{ ch = "Start, stop, switch"; img = "large-running"; r = @(65, 555, 335, 38); t = "Switch, Stop, Settings"; d = "Switch opens the task picker: recent tasks, live search and a comment." }
     @{ ch = "Start, stop, switch"; mock = "keys"; t = "From anywhere"; d = "Press Ctrl + Alt + E in any app to start or stop, even when the widget is hidden." }
-    @{ ch = "Start, stop, switch"; mock = "menu"; t = "Right-click for more"; d = "Favourites, focus, edit note, add missed time, hide names, shape, settings and this tour." }
-    @{ ch = "Colours"; img = "large-break"; r = @(44, 44, 342, 606); t = "On a break"; d = "Teal with a steaming cup. The bar shows how much of today's break allowance you've used." }
-    @{ ch = "Colours"; img = "large-overbreak"; r = @(44, 44, 342, 606); t = "Break over the limit"; d = "Red-orange with chasing lights and an alert. Time to get back." }
-    @{ ch = "Colours"; img = "large-stopped"; r = @(56, 108, 300, 104); t = "No timer running"; d = "The widget turns red and counts how long the timer has been off." }
-    @{ ch = "Focus"; img = "large-focus"; r = @(56, 64, 232, 40); t = "Focus sessions"; d = "Right-click, Focus, 25 or 50 min. The lights count down, then a chime and a break." }
-    @{ ch = "Privacy"; img = "large-privacy"; r = @(282, 68, 36, 34); t = "Hide names and times"; d = "Click the eye and everything turns into dots. Also hidden from screen sharing." }
+    @{ ch = "Start, stop, switch"; mock = "menu"; t = "Right-click for more"; d = "Favourites, focus, comment, add missed time, hide names, shape, settings and this tour." }
+    @{ ch = "Clock in, clock out"; img = "large-clockedin-running"; r = @(245, 555, 109, 38); t = "Clock in and out"; d = "One click clocks you in or out in Everhour. Clocking out stops the running timer too." }
+    @{ ch = "Clock in, clock out"; img = "large-clockedout"; r = @(57, 112, 300, 62); t = "Clocked out"; d = "The widget rests: nothing counts and nothing turns red until you clock in again." }
+    @{ ch = "Colours"; img = "large-break"; r = @(44, 44, 377, 566); t = "On a break"; d = "Teal with a steaming cup. The bar shows how much of today's break allowance you've used." }
+    @{ ch = "Colours"; img = "large-overbreak"; r = @(44, 44, 377, 566); t = "Break over the limit"; d = "Red-orange with chasing lights and an alert. Time to get back." }
+    @{ ch = "Colours"; img = "large-stopped"; r = @(57, 112, 300, 62); t = "No timer running"; d = "The widget turns red and counts how long the timer has been off." }
+    @{ ch = "Screen lock"; img = "hub-settings-focusbreaks"; r = @(28, 232, 446, 58); t = "Lock the screen = break"; d = "Lock the PC while you work and the break timer starts by itself. Unlock, and your task carries on." }
+    @{ ch = "Screen lock"; img = "large-running"; r = @(57, 295, 350, 32); t = "Meetings keep running"; d = "Tasks with words like meeting, call or training are left alone, and so is any live Teams or Zoom call." }
+    @{ ch = "Focus"; img = "large-focus"; r = @(57, 66, 190, 34); t = "Focus sessions"; d = "Right-click, Focus, 25 or 50 min. The lights count down, then a chime and a break." }
+    @{ ch = "Privacy"; img = "large-privacy"; r = @(314, 70, 32, 28); t = "Hide names and times"; d = "Click the eye and everything turns into dots. Also hidden from screen sharing." }
     @{ ch = "Shapes"; img = "square-running"; r = $null; t = "Square"; d = "A compact square. Click it to open the lists." }
     @{ ch = "Shapes"; img = "wide-running"; r = $null; t = "Wide"; d = "A slim bar for the top or bottom of the screen." }
     @{ ch = "Shapes"; img = "peek-stopped"; r = $null; t = "Auto-hide"; d = "The widget slides into the screen edge; this strip keeps showing the status. Hover it to bring it back." }
-    @{ ch = "Settings"; img = "hub-settings-home"; r = @(30, 272, 440, 456); t = "Settings"; d = "Short pages; every change saves and shows on the widget at once." }
-    @{ ch = "Settings"; img = "hub-settings-appearance"; r = @(30, 92, 440, 170); t = "Appearance"; d = "Six themes, three shapes, twelve fonts, text size and background." }
-    @{ ch = "Settings"; img = "hub-settings-workday"; r = @(30, 166, 440, 190); t = "Work hours"; d = "Scroll the wheels to set your hours, then pick your days and reminders." }
-    @{ ch = "Updates"; img = "large-update-pill"; r = @(62, 68, 154, 32); t = "Always up to date"; d = "New versions install themselves. If you turned that off, click the Update pill." }
+    @{ ch = "Settings"; img = "hub-settings-home"; r = @(30, 240, 440, 520); t = "Settings"; d = "Short pages; every change saves and shows on the widget at once." }
+    @{ ch = "Settings"; img = "hub-settings-appearance"; r = @(30, 100, 440, 155); t = "Appearance"; d = "Six themes, three shapes, twelve fonts, text size and background." }
+    @{ ch = "Settings"; img = "hub-settings-workday"; r = @(30, 190, 440, 190); t = "Work hours"; d = "Scroll the wheels to set your hours, then pick your days and reminders." }
+    @{ ch = "Updates"; img = "large-update-pill"; r = @(76, 68, 124, 30); t = "Always up to date"; d = "New versions install themselves. If you turned that off, click the Update pill." }
 )
 foreach ($sc in $Script:TourScenes) { $sc.Ms = [Math]::Max(5200, [Math]::Min(9500, 3200 + $sc.d.Length * 38)) }
 
 # Every file the widget needs besides the script; missing ones are fetched.
-$Script:AssetFiles = @("assets/guide.html") + @($Script:TourScenes | Where-Object { $_.img } | ForEach-Object { "assets/tour/$($_.img).png" } | Select-Object -Unique) +
-    @($Script:FontCatalog.Values | Where-Object { $_.File } | ForEach-Object { "assets/fonts/$($_.File)-Regular.ttf"; "assets/fonts/$($_.File)-Bold.ttf" })
-
 $Script:TourImages = @{}
 function Get-TourImage([string]$name) {
     if ($Script:TourImages.ContainsKey($name)) { return $Script:TourImages[$name] }
@@ -5198,7 +5273,7 @@ function Draw-TourStage($g, [int]$w, [int]$h) {
         return
     }
     if ($sc.mock -eq "menu") {
-        $items = @("Start a timer...", "Stop timer", "Favourites", "Focus", "-", "Edit note...", "Add missed time...", "Hide names and times", "-", "Shape: switch to square", "Settings...", "How to use...")
+        $items = @("Start a timer...", "Stop timer", "Favourites", "Focus", "-", "Comment...", "Add missed time...", "Hide names and times", "-", "Shape: switch to square", "Settings...", "How to use...")
         $mw = [single](Px 220); $ih = [single](Px 22)
         $mh = ($items | ForEach-Object { if ($_ -eq "-") { Px 9 } else { $ih } } | Measure-Object -Sum).Sum + (Px 12)
         $mx = ($w - $mw) / 2; $my = ($h - $mh) / 2
@@ -5256,27 +5331,29 @@ function Draw-TourStage($g, [int]$w, [int]$h) {
     $g.Restore($state)
 }
 
-# Fetch any shipped file that's missing (e.g. the tour pictures, when an older
-# updater installed this version without them).
+# Fetch any shipped file that's missing (deleted, or a font Windows held on to
+# during an update). Each is checked against the signed list of this version
+# before it is put in place.
 $Script:AssetWorker = {
     param($Base, $Root, $Files)
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
     $got = 0; $err = ""
     foreach ($f in $Files) {
+        $dst = Join-Path $Root ($f.p -replace "/", "\"); $part = "$dst.part"
         try {
-            $dst = Join-Path $Root ($f -replace "/", "\")
             New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
-            try { Invoke-WebRequest -Uri ($Base + $f) -OutFile "$dst.part" -UseBasicParsing -TimeoutSec 20 }
+            try { Invoke-WebRequest -Uri ($Base + $f.p) -OutFile $part -UseBasicParsing -TimeoutSec 20 }
             catch {
                 # same IPv6 trouble as the update check: retry with curl over IPv4
                 $curl = Join-Path $env:WINDIR "System32\curl.exe"
                 if (-not (Test-Path $curl)) { throw }
-                & $curl -4 -s -f -L --proto "=https" --proto-redir "=https" -m 120 -o "$dst.part" ($Base + $f)
+                & $curl -4 -s -f -L --proto "=https" --proto-redir "=https" -m 120 -o $part ($Base + $f.p)
                 if ($LASTEXITCODE -ne 0) { throw "curl exit $LASTEXITCODE" }
             }
-            Move-Item "$dst.part" $dst -Force
+            if ((Get-FileHash $part -Algorithm SHA256).Hash -ne $f.h) { throw "$($f.p) is not the signed file" }
+            Move-Item $part $dst -Force
             $got++
-        } catch { $err = $_.Exception.Message }
+        } catch { $err = $_.Exception.Message; Remove-Item $part -Force -ErrorAction SilentlyContinue }
     }
     [pscustomobject]@{ Name = "assets"; Ok = ($err -eq ""); Code = 0; Data = $got; Error = $err }
 }.ToString()
@@ -5286,12 +5363,16 @@ function Ensure-Assets([switch]$Force) {
     if (-not $Force -and $Script:AssetsChecked) { return }
     $Script:AssetsChecked = $true
     if (Test-Path (Join-Path $ScriptDir ".git")) { return }
-    $missing = @($Script:AssetFiles | Where-Object { -not (Test-Path (Join-Path $ScriptDir ($_ -replace "/", "\"))) })
+    $rf = Join-Path $ScriptDir ($Script:ReleaseFile -replace "/", "\")
+    if (-not (Test-Path $rf)) { return }
+    $rel = Read-Release ([IO.File]::ReadAllText($rf))
+    if (-not $rel -or $rel.Version -ne $Script:Version) { return }
+    $missing = @($rel.Files | Where-Object { $_.p -like "assets/*" -and -not (Test-Path (Join-Path $ScriptDir ($_.p -replace "/", "\")) -ErrorAction SilentlyContinue) })
     if ($missing.Count -eq 0) { return }
     $Script:AssetsBusy = $true
     $ps = [powershell]::Create()
     $ps.RunspacePool = $Script:Pool
-    [void]$ps.AddScript($Script:AssetWorker).AddArgument("https://raw.githubusercontent.com/Rahul-Undefined/Everhour-Widget/main/").AddArgument($ScriptDir).AddArgument($missing)
+    [void]$ps.AddScript($Script:AssetWorker).AddArgument($Script:UpdateBase).AddArgument($ScriptDir).AddArgument($missing)
     $h = $ps.BeginInvoke()
     [void]$Script:Jobs.Add([pscustomobject]@{ PS = $ps; Handle = $h; OnDone = {
         param($m)
@@ -5402,28 +5483,6 @@ function Build-Page-advanced($p) {
     $Script:Hub.HotNote = New-Label $msg 24 $y 352 36 $FontSmall $UI.Muted
     [void](Add-HubCtrl $p $Script:Hub.HotNote); $y += 44
 
-    [void](Add-HubCtrl $p (New-Caps "Voice commands" 24 $y)); $y += 22
-    [void](Add-HubCtrl $p (New-HubToggle "Mic on the widget" "VoiceEnabled" 24 $y 352 "Say: start break, back to work, clock in, clock out")); $y += 54
-    $vhot = New-TextBox 24 $y 352 ([string]$Script:Cfg.VoiceHotkey) "Click here, then press your keys"
-    $vhot.ReadOnly = $true; $vhot.BackColor = $UI.Card; $vhot.Cursor = "Hand"
-    $vhot.Add_KeyDown({
-        param($s, $e)
-        $e.SuppressKeyPress = $true; $e.Handled = $true
-        $k = $e.KeyCode.ToString()
-        if ($k -in @("ControlKey", "ShiftKey", "Menu", "LWin", "RWin", "Back", "Delete", "Escape")) { return }
-        $parts = @()
-        if ($e.Control) { $parts += "Ctrl" }
-        if ($e.Alt) { $parts += "Alt" }
-        if ($e.Shift) { $parts += "Shift" }
-        if ($parts.Count -eq 0) { return }
-        $s.Text = (($parts + $k) -join "+")
-        $Script:Cfg.VoiceHotkey = $s.Text; Save-Config; Register-VoiceHotkey
-        $Script:Hub.VoiceNote.Text = if ($Script:VoiceHotStatus) { $Script:VoiceHotStatus } else { "Saved - press it and speak." }
-    })
-    [void](Add-HubCtrl $p $vhot); $y += 34
-    $vmsg = if ($Script:VoiceHotStatus) { $Script:VoiceHotStatus } else { "Press the shortcut (or click the mic), then speak within 5 seconds. Works offline." }
-    $Script:Hub.VoiceNote = New-Label $vmsg 24 $y 352 36 $FontSmall $UI.Muted
-    [void](Add-HubCtrl $p $Script:Hub.VoiceNote)
     return "Advanced"
 }
 
@@ -5543,7 +5602,7 @@ function Show-Hub([string]$Mode = "settings", [string]$Page = "") {
     $f.Add_Paint({ param($s, $e) if (-not $Script:DwmRounded) { $pn = New-Object System.Drawing.Pen($UI.Line); $e.Graphics.DrawRectangle($pn, 0, 0, $s.Width - 1, $s.Height - 1); $pn.Dispose() } })
 
     $first = if ($setup) { "welcome" } elseif ($Page) { $Page } else { "home" }
-    if (-not $setup -and $Page -and $Page -ne "home") { [void]$H.Stack.Add("home") }
+    if ($Mode -eq "settings" -and $Page -and $Page -ne "home") { [void]$H.Stack.Add("home") }
     Hub-Go $first 1 -NoAnim
     if (-not $RenderPreview) { $f.Opacity = 0 }
     try { [void]$f.ShowDialog() } finally {
@@ -5654,7 +5713,7 @@ function Hub-Connect {
     $H = $Script:Hub
     $k = $H.KeyBox.Text.Trim()
     if (-not $k) {
-        if ($H.HadKey -or $H.KeyOk) { if ($H.Mode -eq "setup") { Hub-Go "theme" 1 }; return }
+        if ($H.HadKey -or $H.KeyOk) { if ($H.Mode -eq "setup") { Hub-Go (Get-PageAfter "connect") 1 }; return }
         $H.KeyStatus.ForeColor = $UI.Danger; $H.KeyStatus.Text = "Paste your API token first."
         return
     }
@@ -5685,7 +5744,9 @@ function Hub-Connect {
             $H.KeyBox.Text = ""
             $who = if ($Script:UserName) { " as $($Script:UserName)" } else { "" }
             $H.KeyStatus.ForeColor = $UI.Good; $H.KeyStatus.Text = "Connected$who."
-            if ($H.Mode -eq "setup") { Hub-Go "theme" 1 }
+            # the token has done its job on the clipboard
+            try { if ([System.Windows.Forms.Clipboard]::GetText().Trim() -eq $k) { [System.Windows.Forms.Clipboard]::Clear() } } catch { }
+            if ($H.Mode -eq "setup") { Hub-Go (Get-PageAfter "connect") 1 }
         }
     }
 }
@@ -6220,30 +6281,6 @@ function Register-Hotkey {
             Write-Log "Hotkey $($Script:Cfg.Hotkey) could not be registered"
         }
     } catch { Write-Log "Hotkey setup failed: $($_.Exception.Message)" }
-    finally { Register-VoiceHotkey }
-}
-
-# A second shortcut, for the microphone.
-$Script:VoiceHot = $null
-$Script:VoiceHotStatus = ""
-function Register-VoiceHotkey {
-    if (-not $Script:HasWinApi) { return }
-    try {
-        if (-not $Script:VoiceHot) {
-            $Script:VoiceHot = New-Object EhHotkey
-            $Script:VoiceHot.add_Pressed({ Start-Voice })
-        }
-        $Script:VoiceHot.Unregister()
-        $Script:VoiceHotStatus = ""
-        if (-not $Script:Cfg.VoiceEnabled) { return }
-        $hk = Parse-Hotkey $Script:Cfg.VoiceHotkey
-        if (-not $hk) { $Script:VoiceHotStatus = "Shortcut not valid"; return }
-        if ([string]$Script:Cfg.VoiceHotkey -eq [string]$Script:Cfg.Hotkey -and $Script:Cfg.HotkeyEnabled) { $Script:VoiceHotStatus = "Same as the start / stop shortcut - pick another."; return }
-        if (-not $Script:VoiceHot.Register([uint32]$hk.Mod, [uint32]$hk.Vk)) {
-            $Script:VoiceHotStatus = "$($Script:Cfg.VoiceHotkey) is already used by another app - pick another."
-            Write-Log "Voice hotkey $($Script:Cfg.VoiceHotkey) could not be registered"
-        }
-    } catch { Write-Log "Voice hotkey setup failed: $($_.Exception.Message)" }
 }
 
 # ===========================================================================
@@ -6259,7 +6296,6 @@ $miStart    = $menu.Items.Add("Start a timer...")
 $miResume   = $menu.Items.Add("Resume last task")
 $miStop     = $menu.Items.Add("Stop timer")
 $miClock    = $menu.Items.Add("Clock in")
-$miVoice    = $menu.Items.Add("Voice command...")
 $miFavs     = New-Object System.Windows.Forms.ToolStripMenuItem("Favourites")
 $miFocus    = New-Object System.Windows.Forms.ToolStripMenuItem("Focus")
 [void]$menu.Items.Add($miFavs); [void]$menu.Items.Add($miFocus)
@@ -6299,8 +6335,6 @@ $menu.Add_Opening({
     $miStop.Enabled = $Script:IsRunning
     $miClock.Visible = Test-ClockOn
     $miClock.Text = if ($Script:ClockState -eq "in") { "Clock out" } else { "Clock in" }
-    $miVoice.Visible = [bool]$Script:Cfg.VoiceEnabled
-    $miVoice.Text = "Voice command...   " + [string]$Script:Cfg.VoiceHotkey
     $last = [string]$Script:Cfg.LastTaskName
     $miResume.Visible = (-not $Script:IsRunning) -and [bool]$Script:Cfg.LastTaskId
     if ($last.Length -gt 34) { $last = $last.Substring(0, 33) + "..." }
@@ -6339,7 +6373,6 @@ $miStart.Add_Click({ Show-TaskPicker })
 $miResume.Add_Click({ Resume-LastTask })
 $miStop.Add_Click({ Stop-Timer })
 $miClock.Add_Click({ Toggle-Clock })
-$miVoice.Add_Click({ Start-Voice })
 $miNote.Add_Click({ Show-NoteDialog })
 $miAddTime.Add_Click({ Show-TaskPicker -AddTime })
 $miRefresh.Add_Click({ $Script:RecordsAt = [DateTime]::MinValue; $Script:WeekAt = [DateTime]::MinValue; Request-Poll -Force })
@@ -6446,7 +6479,6 @@ $form.Add_MouseUp({
         "b_stop"     { if ($Script:IsRunning) { Stop-Timer } else { Resume-LastTask } }
         "b_settings" { Show-Settings }
         "b_clock"    { Toggle-Clock }
-        "mic"        { Start-Voice }
         "note"       { Show-NoteDialog }
         default      { if ($Script:Cfg.Shape -ne "Large") { Set-Expanded (-not $Script:IsExpanded) } }
     }
@@ -6482,8 +6514,6 @@ $notify.Add_BalloonTipClicked({
         "key"    { Change-ApiKey | Out-Null }
         "update" { Install-Update }
         "focus"  { Start-Focus 0 }
-        "micsettings"    { try { Start-Process "ms-settings:privacy-microphone" } catch { } }
-        "speechsettings" { try { Start-Process "ms-settings:speech" } catch { } }
     }
 })
 $notify.Add_BalloonTipClosed({ $notify.Visible = $false })
@@ -6514,6 +6544,90 @@ function Check-IdleNudge {
 }
 
 # ===========================================================================
+#  TEAM PACKAGE  ("Make Team Package.bat": -BuildTeam)
+#  Asks once for the company's work hours, break and meeting words, allowance
+#  and target, and writes a Share zip with them inside. Starts from this PC's
+#  own settings; nothing here is saved back to them, and the API token is
+#  never part of it.
+# ===========================================================================
+function Build-Page-team($p) {
+    $H = $Script:Hub
+    $y = Add-Hero $p "Team package" "New people get these answers filled in and only paste their own API token. They can still change their settings later."
+    [void](Add-HubCtrl $p (New-Caps "Team or company name" 24 $y)); $y += 22
+    $H.TeamName = New-TextBox 24 $y 352 ([string]$Script:TeamDraft.Name) "e.g. Acme"
+    [void](Add-HubCtrl $p $H.TeamName); $y += 42
+    [void](Add-HubCtrl $p (New-Caps "Work hours (24-hour clock)" 24 $y)); $y += 22
+    $H.TeamStart = New-TextBox 24 $y 90 ([string]$Script:Cfg.WorkStart) "09:30"; [void](Add-HubCtrl $p $H.TeamStart)
+    [void](Add-HubCtrl $p (New-Label "to" 126 ($y + 3) 24 22 $FontUI $UI.Muted))
+    $H.TeamEnd = New-TextBox 156 $y 90 ([string]$Script:Cfg.WorkEnd) "18:30"; [void](Add-HubCtrl $p $H.TeamEnd); $y += 42
+    [void](Add-HubCtrl $p (New-Caps "Work days" 24 $y)); $y += 22
+    $days = @("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun") | ForEach-Object { @{ L = $_; V = $_ } }
+    $ch = Add-HubCtrl $p (New-Chips $days 24 $y 352 { @(([string]$Script:Cfg.WorkDays) -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ }) } {
+        param($v)
+        $order = @("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+        $Script:Cfg.WorkDays = (@($order | Where-Object { @($v) -contains $_ })) -join ","
+    } -Multi)
+    $y = Below $ch
+    [void](Add-HubCtrl $p (New-Caps "A task is a break when its name has" 24 $y)); $y += 22
+    $H.TeamBreak = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "break, lunch"; [void](Add-HubCtrl $p $H.TeamBreak); $y += 42
+    [void](Add-HubCtrl $p (New-Caps "Screen lock never breaks tasks with" 24 $y)); $y += 22
+    $H.TeamKeep = New-TextBox 24 $y 352 ([string]$Script:Cfg.LockKeepWords) "meeting, call, training"; [void](Add-HubCtrl $p $H.TeamKeep); $y += 42
+    [void](Add-HubCtrl $p (New-Caps "Daily break allowance" 24 $y)); $y += 22
+    $ch = Add-HubCtrl $p (New-Chips @(@{ L = "30 min"; V = 30 }, @{ L = "45 min"; V = 45 }, @{ L = "1 hour"; V = 60 }, @{ L = "90 min"; V = 90 }) 24 $y 352 { [int]$Script:Cfg.BreakLimitMinutes } { param($v) $Script:Cfg.BreakLimitMinutes = [int][Math]::Min(600, $v) } "min")
+    $y = Below $ch
+    [void](Add-HubCtrl $p (New-Caps "Daily target" 24 $y)); $y += 22
+    $ch = Add-HubCtrl $p (New-Chips @(@{ L = "7 h"; V = 7 }, @{ L = "8 h"; V = 8 }, @{ L = "9 h"; V = 9 }) 24 $y 352 { [double]$Script:Cfg.DailyTargetHours } { param($v) $Script:Cfg.DailyTargetHours = [double][Math]::Min(24, $v) } "h")
+    $y = Below $ch
+    [void](Add-HubCtrl $p (New-Caps "Look" 24 $y)); $y += 22
+    $looks = @(@{ L = "Standard"; V = "standard" }, @{ L = "Same as mine"; V = "mine" }, @{ L = "Let them choose"; V = "ask" })
+    $ch = Add-HubCtrl $p (New-Chips $looks 24 $y 352 { $Script:TeamDraft.Look } { param($v) $Script:TeamDraft.Look = $v })
+    $y = Below $ch
+    $H.TeamNote = New-Label "" 24 $y 352 40 $FontUI $UI.Muted; [void](Add-HubCtrl $p $H.TeamNote); $y += 44
+    $b = New-FlatButton -Text "Create package" -X 24 -Y $y -W 352 -H 44 -Primary
+    $b.Add_Click({ Save-TeamPackage })
+    [void](Add-HubCtrl $p $b); $y += 60
+    $sp = New-PaintPanel 0 $y 1 1; [void](Add-HubCtrl $p $sp)
+    return "Team package"
+}
+function Get-TeamJson {
+    $c = $Script:Cfg
+    $set = [ordered]@{}
+    foreach ($k in @("BreakKeywords", "LockKeepWords", "BreakLimitMinutes", "DailyTargetHours", "WorkStart", "WorkEnd", "WorkDays")) { $set[$k] = $c[$k] }
+    foreach ($k in @("BreakOnLock", "ClockInOut", "HideFromCapture", "AutoUpdate")) { $set[$k] = $true }
+    if ($Script:TeamDraft.Look -eq "mine") {
+        $th = Get-CurrentThemeName
+        if ($th -ne "Custom") { $set.Theme = $th }
+        foreach ($k in @("Shape", "TextSize", "FontFamily")) { $set[$k] = $c[$k] }
+    }
+    return ([pscustomobject][ordered]@{ Team = $Script:TeamDraft.Name; Rev = (Get-Date).ToString("yyyyMMdd-HHmmss"); AskLook = ($Script:TeamDraft.Look -eq "ask"); Settings = [pscustomobject]$set } | ConvertTo-Json -Depth 4)
+}
+function Save-TeamPackage {
+    $H = $Script:Hub
+    $say = { param($t, $c) $H.TeamNote.ForeColor = $c; $H.TeamNote.Text = $t; $H.TeamNote.Refresh() }
+    $ws = $H.TeamStart.Text.Trim(); $we = $H.TeamEnd.Text.Trim()
+    if (-not (Parse-HHmm $ws) -or -not (Parse-HHmm $we)) { & $say "Write the work hours like 09:30 and 18:30." $UI.Danger; return }
+    if (-not $H.TeamBreak.Text.Trim()) { & $say "Give at least one word that marks a break task." $UI.Danger; return }
+    $Script:TeamDraft.Name = $H.TeamName.Text.Trim()
+    $Script:Cfg.WorkStart = $ws; $Script:Cfg.WorkEnd = $we
+    $Script:Cfg.BreakKeywords = $H.TeamBreak.Text.Trim(); $Script:Cfg.LockKeepWords = $H.TeamKeep.Text.Trim()
+    & $say "Making the package..." $UI.Muted
+    try {
+        $json = Get-TeamJson
+        # kept here for next time (and for Build Share Folder.bat); not in git
+        [IO.File]::WriteAllText((Join-Path $ScriptDir $Script:TeamFile), $json, (New-Object Text.UTF8Encoding($false)))
+        $zip = New-SharePackage $json $Script:TeamDraft.Name
+        & $say "Ready: Share\Everhour Widget.zip - send it to your team." $UI.Good
+        Start-Process explorer.exe "/select,`"$zip`""
+    } catch { & $say "Couldn't make it: $($_.Exception.Message)" $UI.Danger }
+}
+if ($BuildTeam) {
+    $Script:TeamDraft = @{ Name = $(if ($Script:Team) { $Script:Team.Name } else { "" }); Look = $(if ($Script:Team -and $Script:Team.AskLook) { "ask" } else { "standard" }) }
+    if ($Script:Team) { foreach ($k in $Script:Team.Values.Keys) { if ($k -in @("BreakKeywords", "LockKeepWords", "BreakLimitMinutes", "DailyTargetHours", "WorkStart", "WorkEnd", "WorkDays")) { $Script:Cfg[$k] = $Script:Team.Values[$k] } } }
+    [void](Show-Hub "team" "team")
+    exit
+}
+
+# ===========================================================================
 #  CLOCK: polling schedule, auto-collapse, redraw when animations are off
 # ===========================================================================
 $uiTimer = New-Object System.Windows.Forms.Timer
@@ -6521,12 +6635,10 @@ $uiTimer.Interval = 1000
 $uiTimer.Add_Tick({
     $now = Get-Date
 
-    $interval = [int]$Script:Cfg.RefreshSeconds
-    if ($now -lt $Script:SlowUntil) { $interval = [Math]::Max($interval, 60) }
-    if (($now - $Script:LastPollReq).TotalSeconds -ge $interval) { Request-Poll }
+    if (($now - $Script:LastPollReq).TotalSeconds -ge (Get-PollInterval)) { Request-Poll }
 
     # today's entries: refresh after changes, every few minutes, and at midnight
-    if ($Script:UserId) {
+    if ($Script:UserId -and -not $Script:ScreenLocked) {
         $todayStr = $now.ToString("yyyy-MM-dd")
         $maxAge = if (Test-ShowsList) { 60 } else { 180 }
         $weekDue = (Test-ShowsList) -and
@@ -6567,9 +6679,12 @@ $uiTimer.Add_Tick({
     if ($Script:Cfg.BreakOnLock -and -not $Script:Cfg.BreakTaskId -and ($now - $Script:StartedAt).TotalSeconds -gt 15) { Find-BreakTask }
     Check-Focus
     if (($now - $Script:StartedAt).TotalSeconds -gt 20) { Ensure-Assets }
-    # look for a new version 30 s after start, then every 6 hours
-    if (($now - $Script:StartedAt).TotalSeconds -gt 30 -and ($now - $Script:UpdCheckedAt).TotalHours -ge 6) { Check-Update }
-    if ($Script:AutoInstallPending -and -not $Script:HubOpen -and -not $Script:PickerOpen -and -not $Script:ActionBusy) { $Script:AutoInstallPending = $false; Install-Update }
+    Report-Start
+    # look for a new version shortly after start, then every 6 hours
+    if (($now - $Script:StartedAt).TotalSeconds -gt $Script:UpdFirstWait -and ($now - $Script:UpdCheckedAt).TotalHours -ge 6) { Check-Update }
+    if (($Script:AutoInstallPending -or $Script:UpdHeld) -and (Test-CanRestart)) {
+        if ($Script:UpdHeld) { On-UpdateDownloaded $Script:UpdHeld } else { $Script:AutoInstallPending = $false; Install-Update }
+    }
 
     if ($notify.Visible -and $now -gt $Script:NotifyHideAt) { $notify.Visible = $false }
     if (-not $Script:Cfg.Animations) {
@@ -6630,15 +6745,17 @@ $form.Add_Shown({
     Place-Form
     Render
     if (-not $NoAutoInstall) {
+        Register-AppsEntry
         if (-not (Test-Autostart) -and -not $Script:Cfg.OnboardingDone) { Install-Autostart | Out-Null }
         else { Repair-Autostart }
     }
     Register-Hotkey
+    Start-LockWatch
+    Restore-LockBreak
     Request-Poll -Force
     $uiTimer.Start()
     $secTimer.Start()
     $deskTimer.Start()
-    if ($Script:HasWinApi) { try { [EhLock]::Start() } catch { Write-Log "Lock watch failed: $($_.Exception.Message)" } }
     if (-not $RenderPreview) { Clear-OldUpdateTemp }
     Update-AnimTimer
     # First run (or first run of a new version): the setup questions. They
@@ -6656,17 +6773,17 @@ $form.Add_Shown({
 })
 
 $form.Add_FormClosing({
+    Report-Start -Closing      # closed by hand soon after an update isn't a failed update
     $uiTimer.Stop(); $secTimer.Stop(); $deskTimer.Stop(); $animTimer.Stop(); $Script:JobTimer.Stop()
     try { if ($Script:Hot) { $Script:Hot.Dispose() } } catch { }
-    try { if ($Script:VoiceHot) { $Script:VoiceHot.Dispose() } } catch { }
-    try { if ("EhVoice" -as [type]) { [EhVoice]::Cancel() } } catch { }
-    try { if ("EhVoiceRt" -as [type]) { [EhVoiceRt]::Cancel() } } catch { }
     $notify.Visible = $false; $notify.Dispose()
 })
 
 # Sample images of the widget, its dialogs and the guide (design checks, README).
 if ($RenderPreview) {
     if (-not (Test-Path $RenderPreview)) { New-Item -ItemType Directory -Path $RenderPreview -Force | Out-Null }
+    # the standard look and settings, whatever this PC's own are
+    foreach ($k in @($Script:Defaults.Keys)) { $Script:Cfg[$k] = $Script:Defaults[$k] }
     $Script:Layered = $true
     $Script:FirstPollDone = $true
     $Script:RecordsLoaded = $true; $Script:WeekLoaded = $true
@@ -6695,12 +6812,42 @@ if ($RenderPreview) {
         $cg.Dispose(); $fr.Dispose()
         $canvas.Save((Join-Path $RenderPreview "$name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
         $canvas.Dispose()
+        # where everything clickable is, for the tour's highlights
+        $areas = [ordered]@{}; foreach ($h in $Script:Hits) { $areas[$h.Name] = @([int]($h.Rect.X + $pad), [int]($h.Rect.Y + $pad), [int]$h.Rect.Width, [int]$h.Rect.Height) }
+        [pscustomobject]$areas | ConvertTo-Json -Compress | Set-Content (Join-Path $RenderPreview "$name.json") -Encoding ASCII
     }
     function Set-Run([string]$id, [string]$name, [int]$dur, [int]$today) {
         $Script:IsRunning = $true; $Script:TaskId = $id; $Script:TaskName = $name
         $Script:BaseDuration = $dur; $Script:TimerToday = $today; $Script:LastPollAt = Get-Date
     }
+    if ($PreviewSet -eq "bench") {
+        $Script:Ready = $false
+        function Bench([string]$n, [int]$k, [scriptblock]$sb) {
+            for ($i = 0; $i -lt 5; $i++) { & $sb }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            for ($i = 0; $i -lt $k; $i++) { & $sb }
+            Write-Host ("{0,-34} {1,7:N2} ms" -f $n, ($sw.Elapsed.TotalMilliseconds / $k))
+        }
+        foreach ($shape in @("Square", "Large", "Wide")) {
+            $Script:Cfg.Shape = $shape; Apply-Theme
+            foreach ($mode in @("work", "break", "stopped")) {
+                if ($mode -eq "stopped") { $Script:IsRunning = $false; $Script:TaskId = ""; $Script:TaskName = "" }
+                elseif ($mode -eq "work") { Set-Run "ev:1" "Q4 dashboard redesign" 4935 6120 } else { Set-Run "ev:3" "Break Time" 900 1500 }
+                Update-ModeAndPalette -Snap
+                Bench "$shape $mode Build-Frame" 25 { (Build-Frame $Script:Pal $Script:Mode).Dispose() }
+            }
+        }
+        $Script:Cfg.Shape = "Large"; Apply-Theme; Set-Run "ev:1" "Q4 dashboard redesign" 4935 6120; Update-ModeAndPalette -Snap
+        $bm = Build-Frame $Script:Pal $Script:Mode; $bg = [System.Drawing.Graphics]::FromImage($bm); $bg.SmoothingMode = "AntiAlias"
+        Bench "Update-ModeAndPalette" 50 { Update-ModeAndPalette }
+        Bench "Draw-EdgeLights (Large)" 50 { Draw-EdgeLights $bg $Script:Pal "work" ([single](Px 300)) ([single](Px 380)) ([single](Px 24)) 2.3 }
+        Bench "PushLayered (off screen)" 50 { [void][EhWin]::PushLayered($form.Handle, $bm, -9000, -9000) }
+        Bench "Get-BreakdownRows" 50 { Get-BreakdownRows }
+        Bench "Clone bitmap" 50 { $bm.Clone().Dispose() }
+        exit
+    }
     $Script:Ready = $false; Apply-Theme
+    if ($PreviewSet -in @("all", "widget")) {
     foreach ($shape in @("Wide", "Square", "Large")) {
         $Script:Cfg.Shape = $shape; Apply-Theme
         $sfx = $shape.ToLower()
@@ -6716,21 +6863,6 @@ if ($RenderPreview) {
         Save-Preview "$sfx-stopped"
         $Script:Hover = "toggle"; Save-Preview "$sfx-stopped-hover"; $Script:Hover = ""
     }
-    $Script:Cfg.Shape = "Wide"
-    # animation cost
-    Set-Run "ev:1" "Q4 dashboard redesign" 4935 6120
-    $Script:FixedAnimT = 0
-    foreach ($mode in @("work", "stopped")) {
-        if ($mode -eq "stopped") { $Script:IsRunning = $false }
-        Update-ModeAndPalette -Snap
-        for ($i = 0; $i -lt 5; $i++) { (Build-Frame $Script:Pal $Script:Mode).Dispose() }   # warm-up
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        for ($i = 0; $i -lt 30; $i++) { (Build-Frame $Script:Pal $Script:Mode).Dispose() }
-        Write-Host ("Frame cost ({0}): {1:N1} ms" -f $mode, ($sw.Elapsed.TotalMilliseconds / 30))
-    }
-    $Script:FixedAnimT = 2.3
-    $Script:IsRunning = $false; $Script:TaskId = ""
-
     # auto-hide edge strip
     foreach ($mode in @("work", "stopped")) {
         $Script:IsRunning = ($mode -eq "work"); if ($Script:IsRunning) { Set-Run "ev:1" "Q4 dashboard redesign" 4935 6120 }
@@ -6743,46 +6875,6 @@ if ($RenderPreview) {
     }
     $Script:IsRunning = $false; $Script:TaskId = ""
 
-    # hub: walk through every setup page, then Settings and its sub-pages
-    $Script:CapQueue = New-Object System.Collections.Queue
-    foreach ($pg in $Script:SetupPages) { $Script:CapQueue.Enqueue("setup:$pg") }
-    $ct = New-Object System.Windows.Forms.Timer
-    $ct.Interval = 900
-    $ct.Add_Tick({
-        $H = $Script:Hub
-        if (-not $H -or $H.Form.IsDisposed -or -not $H.Form.Visible) { return }
-        if ($H.Slide) { Finish-Slide }
-        $f = $H.Form
-        $nm = "$($H.Mode)-$($H.PageName)$($Script:CapSuffix)"
-        if ($Script:CapScrollNext) { $H.Current.AutoScrollPosition = New-Object System.Drawing.Point(0, 99999); $f.Refresh(); $nm += "-bottom" }
-        $cb = New-Object System.Drawing.Bitmap($f.Width, $f.Height)
-        $f.DrawToBitmap($cb, (New-Object System.Drawing.Rectangle(0, 0, $f.Width, $f.Height)))
-        $cb.Save((Join-Path $RenderPreview "hub-$nm.png"), [System.Drawing.Imaging.ImageFormat]::Png)
-        $cb.Dispose()
-        if ($Script:CapScrollNext) { $Script:CapScrollNext = $false; $H.Current.AutoScrollPosition = New-Object System.Drawing.Point(0, 0) }
-        if ($Script:CapQueue.Count -eq 0) { $this.Stop(); $f.Close(); return }
-        $next = [string]$Script:CapQueue.Dequeue()
-        $parts = $next.Split(":")
-        if ($parts[0] -ne $H.Mode) { $f.Close(); return }
-        if ($parts[1] -eq "_scroll") { $Script:CapScrollNext = $true; return }
-        Hub-Go $parts[1] 1 -NoAnim
-    })
-    [void]$Script:CapQueue.Dequeue()      # setup starts on its first page by itself
-    $ct.Start()
-    Show-Hub "setup" | Out-Null
-    foreach ($pg in @("tour", "appearance", "behaviour", "focusbreaks", "workday", "favourites", "advanced", "account")) { $Script:CapQueue.Enqueue("settings:$pg") }
-    $ct.Start()
-    Show-Hub "settings" | Out-Null
-    foreach ($th in @("Ocean", "Light", "Sunset")) {
-        foreach ($k in $Script:Themes[$th].Keys) { $Script:Cfg[$k] = $Script:Themes[$th][$k] }
-        Apply-Theme
-        $Script:CapSuffix = "-" + $th.ToLower()
-        $Script:CapQueue.Enqueue("settings:appearance")
-        $ct.Start()
-        Show-Hub "settings" | Out-Null
-    }
-    $Script:CapSuffix = ""
-    $ct.Stop()
     # focus session look
     $Script:Cfg.Shape = "Large"; Apply-Theme; Set-Run "ev:1" "Q4 dashboard redesign" 4935 6120
     $Script:FocusPhase = "focus"; $Script:FocusLen = 1500; $Script:FocusEnd = (Get-Date).AddMinutes(17)
@@ -6812,7 +6904,7 @@ if ($RenderPreview) {
     Save-Preview "large-clockedin-stopped"
     Set-Run "ev:1" "Q4 dashboard redesign" 4935 6120; Save-Preview "large-clockedin-running"
     $Script:IsRunning = $false; $Script:TaskId = ""; $Script:ClockState = ""; $Script:ClockUsed = $false
-    # the quick-control pill (comment, mic, eye) in every shape, mode and a few themes
+    # the quick-control pill (comment, eye) in every shape, mode and a few themes
     $keep = @{}; foreach ($k in $Script:Themes["Graphite"].Keys) { $keep[$k] = $Script:Cfg[$k] }
     foreach ($th in @("Graphite", "Light", "Ocean")) {
         foreach ($k in $Script:Themes[$th].Keys) { $Script:Cfg[$k] = $Script:Themes[$th][$k] }
@@ -6829,8 +6921,65 @@ if ($RenderPreview) {
     foreach ($k in $keep.Keys) { $Script:Cfg[$k] = $keep[$k] }
     $Script:Cfg.Shape = "Large"; Apply-Theme
     Set-Run "ev:1" "Q4 dashboard redesign" 4935 6120; $Script:TimerComment = "design review"
-    foreach ($h in @("note", "mic", "eye")) { $Script:Hover = $h; Save-Preview "pill-hover-$h" }
+    foreach ($h in @("note", "eye")) { $Script:Hover = $h; Save-Preview "pill-hover-$h" }
     $Script:Hover = ""; $Script:TimerComment = ""; $Script:IsRunning = $false; $Script:TaskId = ""
+    }
+    if ($PreviewSet -in @("all", "pages", "team")) {
+    # hub: walk through every setup page, then Settings and its sub-pages
+    $Script:CapQueue = New-Object System.Collections.Queue
+    foreach ($pg in $Script:SetupPages) { $Script:CapQueue.Enqueue("setup:$pg") }
+    $ct = New-Object System.Windows.Forms.Timer
+    $ct.Interval = 900
+    $ct.Add_Tick({
+        $H = $Script:Hub
+        if (-not $H -or $H.Form.IsDisposed -or -not $H.Form.Visible) { return }
+        if ($H.Slide) { Finish-Slide }
+        $f = $H.Form
+        $nm = "$($H.Mode)-$($H.PageName)$($Script:CapSuffix)"
+        if ($Script:CapScrollNext) { $H.Current.AutoScrollPosition = New-Object System.Drawing.Point(0, 99999); $f.Refresh(); $nm += "-bottom" }
+        $cb = New-Object System.Drawing.Bitmap($f.Width, $f.Height)
+        $f.DrawToBitmap($cb, (New-Object System.Drawing.Rectangle(0, 0, $f.Width, $f.Height)))
+        $cb.Save((Join-Path $RenderPreview "hub-$nm.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+        $cb.Dispose()
+        if ($Script:CapScrollNext) { $Script:CapScrollNext = $false; $H.Current.AutoScrollPosition = New-Object System.Drawing.Point(0, 0) }
+        if ($Script:CapQueue.Count -eq 0) { $this.Stop(); $f.Close(); return }
+        $next = [string]$Script:CapQueue.Dequeue()
+        $parts = $next.Split(":")
+        if ($parts[0] -ne $H.Mode) { $f.Close(); return }
+        if ($parts[1] -eq "_scroll") { $Script:CapScrollNext = $true; return }
+        Hub-Go $parts[1] 1 -NoAnim
+    })
+    if ($PreviewSet -ne "pages") {
+        # what a team package looks like: its three questions, and the builder
+        $pagesWere = $Script:SetupPages; $queueWas = $Script:CapQueue
+        $Script:Team = @{ Name = "Omnifi"; AskLook = $false }; $Script:TeamDraft = @{ Name = "Omnifi"; Look = "standard" }
+        $Script:SetupPages = @("welcome", "connect", "finish")
+        $Script:CapSuffix = "-team"
+        $Script:CapQueue = New-Object System.Collections.Queue
+        foreach ($pg in @("connect", "finish")) { $Script:CapQueue.Enqueue("setup:$pg") }
+        $ct.Start(); Show-Hub "setup" | Out-Null
+        $Script:CapQueue.Enqueue("team:_scroll")
+        $ct.Start(); Show-Hub "team" "team" | Out-Null
+        $ct.Stop()
+        $Script:Team = $null; $Script:SetupPages = $pagesWere; $Script:CapQueue = $queueWas; $Script:CapSuffix = ""
+        if ($PreviewSet -eq "team") { Write-Host "Preview images written to $RenderPreview"; exit }
+    }
+    [void]$Script:CapQueue.Dequeue()      # setup starts on its first page by itself
+    $ct.Start()
+    Show-Hub "setup" | Out-Null
+    foreach ($pg in @("tour", "appearance", "behaviour", "focusbreaks", "workday", "favourites", "advanced", "account")) { $Script:CapQueue.Enqueue("settings:$pg") }
+    $ct.Start()
+    Show-Hub "settings" | Out-Null
+    foreach ($th in @("Ocean", "Light", "Sunset")) {
+        foreach ($k in $Script:Themes[$th].Keys) { $Script:Cfg[$k] = $Script:Themes[$th][$k] }
+        Apply-Theme
+        $Script:CapSuffix = "-" + $th.ToLower()
+        $Script:CapQueue.Enqueue("settings:appearance")
+        $ct.Start()
+        Show-Hub "settings" | Out-Null
+    }
+    $Script:CapSuffix = ""
+    $ct.Stop()
     # add-missed-time picker
     $pt = New-Object System.Windows.Forms.Timer
     $pt.Interval = 4500
@@ -6843,6 +6992,7 @@ if ($RenderPreview) {
         $cb.Dispose(); $fm.Close()
     })
     $pt.Start(); Show-TaskPicker -AddTime
+    }
     Write-Host "Preview images written to $RenderPreview"
     exit
 }

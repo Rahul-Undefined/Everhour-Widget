@@ -35,7 +35,7 @@ Whatever the shape, the widget never goes off screen: opening it near an edge ma
 
 ## How to use
 
-Right-click the widget and choose **How to use...** for a three-minute interactive tour played over real screenshots (also in Settings → Account and updates). The tour is `assets/guide.html`; it works offline.
+Right-click the widget and choose **How to use...** for a three-minute animated tour inside the widget's own settings window (also in Settings → How to use). The same tour as a web page is `assets/guide.html`; both work offline.
 
 ## Today and This week
 
@@ -66,17 +66,17 @@ If you use Everhour timecards, the widget clocks you in and out: the **Clock in 
 - **Edge lights** — a dot-matrix ring that tracks seconds, focus sessions and breaks
 - **One-click start / stop** — the round button resumes your last task
 - **Task picker** — favourites first, recent tasks, live search, an optional note, confirm before switching
-- **Automatic updates** — checks GitHub every few hours and installs a new version with one click
+- **Automatic, signed updates** — a new version installs itself, but only if it carries the maintainer's signature; if it doesn't start properly, the previous version comes back by itself
 - **Global shortcut** — `Ctrl+Alt+E` starts or stops the timer from anywhere
 - **Win+R → `Everhour`** — opens the widget, or brings it to the front if it's already running
-- **Comment from the widget** — the speech bubble next to the mic adds or changes the comment on the running entry, posted to Everhour (filled when there is one; hover to read it)
-- **Voice commands** — click the mic on the widget or press `Ctrl+Alt+V` and say *start break*, *back to work*, *clock in*, *clock out*, *stop timer*, *start timer* or *start &lt;favourite task&gt;*. Uses the speech recogniser built into Windows, offline — the classic one where it exists, otherwise Windows 10/11's own speech (so English-India and other Windows languages work too); the microphone is on only for five seconds after you ask (Settings → Advanced). If it doesn't work, *Troubleshoot.bat* says why: microphone blocked for desktop apps, or no speech pack installed
+- **Comment from the widget** — the speech bubble next to the eye adds or changes the comment on the running entry, posted to Everhour (filled when there is one; hover to read it)
 - **Stays on Show desktop** — Win+D or the taskbar corner don't hide it (Settings → Widget)
 - **Real-time timer** — synced to Everhour's clock (network delay is taken out), refreshed every 10 s by default
 - **Hidden from screen sharing** — Teams, Zoom, Meet and screenshots don't see it
 - **Modern fonts** — Inter (iPhone style), Doto (Nothing dot-matrix), Space Grotesk, Geist, Poppins, Manrope, Outfit, Sora and more
 - **Themes** — Graphite, Ocean, Midnight, Forest, Sunset, Light
 - **Never freezes** — Everhour calls run in the background; offline shows a tag and keeps counting
+- **Light on the PC** — draws less when nothing moves, when it's covered and on battery, and nothing at all while the screen is locked
 - **Silent start** — no console windows flash at login
 - **High-DPI and multi-monitor** aware; API token stored encrypted (Windows DPAPI)
 
@@ -99,25 +99,28 @@ Right-click → **Settings**. A compact list: look (theme, shape, font, text siz
 ## Install
 
 1. Download this repository (Code → Download ZIP) and unzip it.
-2. Double-click **`Install Everhour Widget.vbs`** (if Windows asks, click *Open*).
+2. Double-click **`Install Everhour Widget.cmd`** (if Windows asks, choose *More info → Run anyway*).
 3. Answer the setup questions.
 
-It installs to `%LOCALAPPDATA%\Programs\EverhourWidget` for your Windows user, starts automatically at login (from the Run list and a sign-in task, so one blocked entry doesn't stop it), adds `Everhour` to Win+R, and keeps working if you delete the download. To run it in place instead, use **`Start Everhour Widget.vbs`**.
+It installs to `%LOCALAPPDATA%\Programs\EverhourWidget` for your Windows user, starts automatically at login (from the Run list and a sign-in task, so one blocked entry doesn't stop it), adds `Everhour` to Win+R, and keeps working if you delete the download. To run it in place instead, use **`Start Everhour Widget.cmd`**.
 
 ### Uninstall
 
 Windows **Settings → Apps → Installed apps → Everhour Widget → Uninstall**, or in the widget **Settings → Account → Uninstall the widget**, or double-click **`Uninstall Everhour Widget.bat`**. It asks first, then stops the widget, removes it from start-up, Win+R and the Apps list, and deletes its folder; tick the box to also delete your settings and saved token. No admin rights needed, and your time in Everhour is not touched. (For scripts: `EverhourWidget.ps1 -Uninstall -Quiet [-KeepSettings]`.)
 
-### Share it with someone
+### Set it up for a team
 
-Run **`Build Share Folder.bat`**. It creates `Share\Everhour Widget` and `Share\Everhour Widget.zip` — send either. Your token is never included.
+Run **`Make Team Package.bat`**. A window asks once for the company's answers — work hours and days, which task names are breaks, which tasks a screen lock must leave alone, break allowance, daily target and look — and writes `Share\Everhour Widget.zip`. Whoever installs from it only pastes their own API token; everything else is filled in and can still be changed in Settings. Someone who already has the widget keeps every setting they changed themselves.
+
+**`Build Share Folder.bat`** makes the same zip without company answers. Your token and settings are never included in either.
 
 ### Updating
 
 - **Version 8 and later:** with *Install updates automatically* on (the default), a new version installs itself shortly after start-up or within a few hours — no clicks. With it off, an **Update to v…** pill appears on the widget; click it to install. Settings and token are always kept.
 - **Version 7:** shows a *"Widget update"* notification — click it, or right-click → *Install update*.
-- **Coming from version 6 or older** (no updater yet): download the new ZIP (Code → Download ZIP), unzip it, and double-click **`Install Everhour Widget.vbs`** once. It replaces the old copy and keeps your settings. From then on updates are automatic.
-- **For the maintainer:** bump `$Script:Version` in `EverhourWidget.ps1` *and* `version` in `version.json`, then push to `main`. Installed widgets compare against `version.json`.
+- **Coming from version 6 or older** (no updater yet): download the new ZIP (Code → Download ZIP), unzip it, and double-click **`Install Everhour Widget.cmd`** once. It replaces the old copy and keeps your settings. From then on updates are automatic.
+- **What an update is checked for:** `assets/release.json` lists every file with its SHA-256 fingerprint and is signed with the maintainer's private key; the widget carries only the public half. A wrong signature, a changed file or an older version is refused. Versions up to 9.7 did not check this yet, so the step to 9.8 is the last unsigned one.
+- **If a new version doesn't start:** the previous one is kept next to it, comes back within about a minute and a half, and the broken version is not tried again.
 
 ## Using it
 
@@ -134,10 +137,13 @@ Run **`Build Share Folder.bat`**. It creates `Share\Everhour Widget` and `Share\
 
 | File | Purpose |
 | --- | --- |
-| `EverhourWidget.ps1` | The widget |
-| `Install Everhour Widget.vbs` | Installs for this user and starts it |
-| `Start Everhour Widget.vbs` | Runs it from this folder |
-| `Build Share Folder.bat` | Makes a folder + zip to give to others |
+| `EverhourWidget.ps1` | The widget (generated from `src/`, don't edit it directly) |
+| `src/` | The widget's source, in 25 parts |
+| `tools/` | Build, release and signing-key backup |
+| `Install Everhour Widget.cmd` | Installs for this user and starts it |
+| `Start Everhour Widget.cmd` | Runs it from this folder |
+| `Make Team Package.bat` | Makes a zip with your company's answers filled in |
+| `Build Share Folder.bat` | Makes a plain zip to give to others |
 | `Stop Widget.bat` | Closes it for this session |
 | `Test Autostart Now.bat` | Proves it will start at login — no reboot needed |
 | `Troubleshoot.bat` | Checks the PC, autostart and your token; writes `troubleshoot-log.txt` |
@@ -152,7 +158,20 @@ Windows 10 (2004 or later) or Windows 11, with Windows PowerShell 5.1 (built in)
 
 ## For developers
 
+Edit the parts in `src/`, then:
+
 ```powershell
+# Join src\*.ps1 into EverhourWidget.ps1 (-Check only compares)
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1
+
 # Draw sample images of every widget state, the edge strip and every settings page, then exit
 powershell -NoProfile -ExecutionPolicy Bypass -File .\EverhourWidget.ps1 -RenderPreview .\preview
+
+# Refresh the tour's pictures, the ones in this file, and assets\guide.html
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-guide.ps1
+
+# Set the version, build, fingerprint and sign; then commit and push to main
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\release.ps1 -Version 9.9 -Notes "What changed"
 ```
+
+Releases are signed with a certificate in the maintainer's Windows certificate store. **Back it up** with `tools\Backup signing key.bat`: without that key no installed widget can ever be updated again.

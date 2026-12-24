@@ -147,7 +147,7 @@ kbd { font-family: var(--mono); }
       </div>
       <div class="mock menu" id="menu" role="presentation">
         <div>Start a timer...</div><div>Stop timer</div><div>Favourites &#x203A;</div><div>Focus &#x203A;</div>
-        <div class="sep"></div><div>Edit note...</div><div>Add missed time...</div><div>Hide names and times</div>
+        <div class="sep"></div><div>Comment...</div><div>Add missed time...</div><div>Hide names and times</div>
         <div class="sep"></div><div>Refresh now</div><div>Open Everhour</div><div>Shape: switch to square</div><div>Settings...</div><div>How to use...</div>
       </div>
       <div class="mock keys" id="keys">
@@ -180,36 +180,7 @@ kbd { font-family: var(--mono); }
 <script>
 (function () {
   // r = highlighted area [x, y, width, height] in the screenshot's own pixels
-  var S = [
-    { ch: "Get started", img: "{{IMG:hub-setup-welcome}}", r: [325, 752, 145, 50], t: "Install it", d: "Double-click Install Everhour Widget.vbs. A short setup opens; press Get started." },
-    { ch: "Get started", img: "{{IMG:hub-setup-connect}}", r: [30, 188, 440, 205], t: "Find your API token", d: "In Everhour: your name (bottom-left), My Profile, Application Access, then copy the API Token. The animation shows where." },
-    { ch: "Get started", img: "{{IMG:hub-setup-connect}}", r: [30, 398, 440, 48], t: "Paste and connect", d: "Paste the token and press Connect. If it's already on your clipboard, it fills in by itself." },
-    { ch: "Get started", img: "{{IMG:hub-setup-theme}}", r: [30, 160, 440, 190], t: "Make it yours", d: "Pick a theme, then a shape, font, text size, work hours, break allowance and daily target. Every answer saves straight away." },
-    { ch: "Get started", img: "{{IMG:hub-setup-finish}}", r: [30, 318, 440, 66], t: "Start tracking", d: "Press Start tracking. From now on the widget starts with Windows by itself." },
-    { ch: "The widget", img: "{{IMG:large-running}}", r: [316, 57, 56, 56], t: "Start and stop", d: "The round button starts or stops the timer. When nothing runs, it resumes the last task you tracked." },
-    { ch: "The widget", img: "{{IMG:large-running}}", r: [56, 108, 262, 100], t: "What you're tracking", d: "The running task and its timer." },
-    { ch: "The widget", img: "{{IMG:large-running}}", r: [56, 184, 316, 48], t: "Today's progress", d: "Time tracked today, filling up towards your daily target." },
-    { ch: "The widget", img: "{{IMG:large-running}}", r: [44, 44, 342, 606], t: "Edge lights", d: "The dots round the border complete one lap every minute, like a seconds hand, on tasks and on breaks." },
-    { ch: "Today and This week", img: "{{IMG:large-running}}", r: [56, 254, 320, 178], t: "Today", d: "Every task you tracked today. Double-click one to start it again; scroll with the mouse wheel for more." },
-    { ch: "Today and This week", img: "{{IMG:large-week-scrolled}}", r: [56, 286, 330, 214], t: "This week", d: "Click This week for the whole week. Only one list is open at a time, so the widget stays compact." },
-    { ch: "Today and This week", img: "{{IMG:large-groups-closed}}", r: [56, 252, 320, 72], t: "Close both", d: "Click a heading to close its list; the widget gets shorter." },
-    { ch: "Start, stop, switch", img: "{{IMG:large-running}}", r: [56, 474, 320, 112], t: "Quick switch", d: "Your favourite tasks, one click to start. Pin up to five with the star in the task picker." },
-    { ch: "Start, stop, switch", img: "{{IMG:large-running}}", r: [56, 594, 320, 46], t: "Switch, Stop, Settings", d: "Switch opens the task picker with your recent tasks, live search and a box for a note." },
-    { ch: "Start, stop, switch", mock: "keys", t: "From anywhere", d: "Press Ctrl + Alt + E in any app to start or stop the timer, even when the widget is hidden." },
-    { ch: "Start, stop, switch", mock: "menu", t: "Right-click for more", d: "Favourites, focus sessions, edit the running note, add time you forgot, hide names and times, change the shape, settings and this tour." },
-    { ch: "Colours", img: "{{IMG:large-break}}", r: [44, 44, 342, 606], t: "On a break", d: "Teal with a steaming cup. The bar shows how much of today's break allowance you've used." },
-    { ch: "Colours", img: "{{IMG:large-overbreak}}", r: [44, 44, 342, 606], t: "Break over the limit", d: "Red-orange with chasing lights and an alert sound. Time to get back." },
-    { ch: "Colours", img: "{{IMG:large-stopped}}", r: [56, 108, 300, 104], t: "No timer running", d: "The widget turns red and counts how long the timer has been off." },
-    { ch: "Focus", img: "{{IMG:large-focus}}", r: [56, 64, 232, 40], t: "Focus sessions", d: "Right-click, Focus, then 25 or 50 min. The edge lights count down; then a chime and a break." },
-    { ch: "Privacy", img: "{{IMG:large-privacy}}", r: [282, 68, 36, 34], t: "Hide names and times", d: "Click the eye and everything turns into dots; click again to show it. The widget is also hidden from screen sharing." },
-    { ch: "Shapes", img: "{{IMG:square-running}}", r: null, t: "Square", d: "A compact square. Click it to open the lists." },
-    { ch: "Shapes", img: "{{IMG:wide-running}}", r: null, t: "Wide", d: "A slim bar that fits along the top or bottom of your screen." },
-    { ch: "Shapes", img: "{{IMG:peek-stopped}}", r: null, t: "Auto-hide", d: "The widget slides into the screen edge; this strip keeps showing the status on every monitor. Hover it to bring the widget back." },
-    { ch: "Settings", img: "{{IMG:hub-settings-home}}", r: [30, 272, 440, 456], t: "Settings", d: "Right-click, Settings. Seven short pages; every change saves and shows on the widget at once." },
-    { ch: "Settings", img: "{{IMG:hub-settings-appearance}}", r: [30, 92, 440, 170], t: "Appearance", d: "Six themes, three shapes, twelve fonts, text size and background." },
-    { ch: "Settings", img: "{{IMG:hub-settings-workday}}", r: [30, 166, 440, 190], t: "Work hours", d: "Scroll the wheels to set your hours, then pick your work days and reminders." },
-    { ch: "Updates", img: "{{IMG:large-update-pill}}", r: [62, 68, 154, 32], t: "Always up to date", d: "New versions install themselves. If you turned that off, click the Update pill on the widget." }
-  ];
+  var S = {{SCENES}};
   S.forEach(function (s) { s.ms = Math.max(5200, Math.min(9500, 3200 + s.d.length * 38)); });
   var total = S.reduce(function (a, s) { return a + s.ms; }, 0);
 

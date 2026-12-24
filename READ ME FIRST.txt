@@ -1,4 +1,4 @@
-EVERHOUR DESKTOP WIDGET  (v9.7)
+EVERHOUR DESKTOP WIDGET  (v9.8)
 ===============================
 
 Shows the Everhour task you are tracking, live, on your desktop.
@@ -7,10 +7,10 @@ No admin rights needed.
 
 SETTING IT UP (one minute, once)
 --------------------------------
-Double-click:  Install Everhour Widget.vbs
+Double-click:  Install Everhour Widget.cmd
    (copies the widget to your user folder and starts it - this folder can
    be deleted afterwards)
-...or, to run it straight from this folder:  Start Everhour Widget.vbs
+...or, to run it straight from this folder:  Start Everhour Widget.cmd
 
 A short animated guide then shows you exactly where your API token is in
 Everhour (your name at the bottom-left > My Profile > Application Access >
@@ -24,13 +24,14 @@ Open it any time: press Win+R, type  Everhour  and press Enter. If it is
 already running it slides out and comes to the front.
 
 
-GIVING IT TO SOMEONE ELSE
--------------------------
-Run:  Build Share Folder.bat
-It makes  Share\Everhour Widget  and  Share\Everhour Widget.zip.
-Send either one. On their laptop they double-click
-"Install Everhour Widget.vbs". Your API token is NOT included - it lives
-only on your PC.
+GIVING IT TO YOUR TEAM
+----------------------
+Run:  Make Team Package.bat
+It asks once for your company's work hours, breaks and target, and makes
+Share\Everhour Widget.zip. On their laptop people unzip it, double-click
+"Install Everhour Widget.cmd" and paste their own API token - nothing else.
+Your token and settings are NOT included - they live only on your PC.
+(Build Share Folder.bat makes the same zip without company answers.)
 
 
 WHAT THE COLOURS MEAN
@@ -64,14 +65,6 @@ USING IT
   Win+D              the widget stays on the desktop (Settings -> Widget)
   Speech bubble      comment on the running entry - posted to Everhour
                      (filled = it already has one; hover to read it)
-  Ctrl+Alt+V / mic   voice: say "start break", "back to work", "clock in",
-                     "clock out", "stop timer", "start timer" or
-                     "start <favourite task>". Offline; the mic is on only
-                     for 5 seconds after you ask (Settings -> Advanced).
-                     Not working? Run Troubleshoot.bat - section [3b] says why:
-                     microphone blocked (Settings > Privacy > Microphone >
-                     allow desktop apps) or no speech pack (Settings > Time &
-                     language > Speech > add your language).
 
 
 CLOCK IN AND CLOCK OUT  (Everhour timecards)
@@ -158,17 +151,14 @@ FAVOURITES, FOCUS AND MORE  (right-click the widget)
   Focus              25 / 50 min focus session; the edge lights count down,
                      then a chime and a break (it can switch to your break
                      task and back for you - Settings -> Focus sessions)
-  Edit note...       change the note on the running entry
+  Comment...         change the comment on the running entry
   Add missed time... add time you forgot to track, to any task and day
   Sounds             soft chimes; turn off in Settings -> Widget
 
 
 UPDATES
 -------
-From version 7 the widget updates itself: when a new version is out you
-get a "Widget update available" message - click it (or right-click ->
-Install update). Settings and token are kept.
-
-Still on version 6 or older? Download the new zip, unzip it and
-double-click "Install Everhour Widget.vbs" once. After that, updates are
-automatic.
+The widget updates itself: a new version installs on its own, and your
+settings and token are kept. Only updates signed by the maker are accepted,
+and if a new version does not start properly the previous one comes back.
+Rather decide yourself? Turn it off in Settings -> Account and updates.
