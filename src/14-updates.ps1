@@ -14,9 +14,8 @@ $Script:UpdateZipUrl = "https://github.com/Rahul-Undefined/Everhour-Widget/archi
 $Script:ReleaseFile  = "assets/release.json"
 $Script:ReleaseKeys  = @("<RSAKeyValue><Modulus>vOeLM2Rie7F8EhaI9Dx6qGKGhWqdKR94ApBiYvvdcoQnkNj/Hl22Cp36B1lEU7E9ZfCQQCAmNphqMA1KJ0jn29dgFjrib/b7FV5RPwS2Z3Hgh/K1Xhw3qs0DQJBJqEr2GfEErRFj3+IVNLqygz2rzzfzSsoJjzKz4UBKfjbvafVnOBP4XJn61G66KXbT/Dk1XY/XTy1WWy9j4tXLpfpVldBc0qFw6fswFQUj3r4CjCA4fCZcY7bwcSfXHuk2OQcMcndlbaAjD6eCxJufdaBfJNHgw4jsItOT3ruTuTwJfacfbZY4DmvlwatL/7NcR3efd5cIetbiGx869mSOeo7+iST/zjKS78wAGJ1URj3vgWBju44V7xvMKBU6NwY+ZLR5mc3LGdcdQOek2ZG+N0VZEoTRwIc7xSAavhZ3h62qaoQJVVNjOh+fH8OQo+Vo49rbSHqgHLmu29UOo6MLGP1FbkkwXB8SRzFL7JjXfdQ0IRjSDaJQd0CqYfO9/cy/w3fJ</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>")
 $Script:UpdateAvail  = $null         # @{ Version; Notes; Files; Text }
-$Script:UpdCheckedAt = [DateTime]::MinValue
 $Script:UpdBusy      = $false
-$Script:UpdFirstWait = Get-Random -Minimum 30 -Maximum 150      # seconds after start: not every PC at once
+$Script:UpdNextAt    = (Get-Date).AddSeconds((Get-Random -Minimum 30 -Maximum 150))      # after the start: not every PC at once
 $Script:StartedAt    = Get-Date
 $Script:StartReported = $false
 
@@ -50,6 +49,7 @@ function Read-Release([string]$text) {
 $Script:UpdWorker = {
     param($Kind, $Base, $ReleaseFile, $ZipUrl, $Files)
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+    $ProgressPreference = "SilentlyContinue"      # counting progress makes downloads crawl in PowerShell 5.1
     $res = [pscustomobject]@{ Name = $Kind; Ok = $false; Code = 0; Data = $null; Error = "" }
     $curl = Join-Path $env:WINDIR "System32\curl.exe"
     try {
@@ -120,40 +120,75 @@ function Start-UpdateJob([string]$kind, $files, [scriptblock]$OnDone) {
     [void]$Script:Jobs.Add([pscustomobject]@{ PS = $ps; Handle = $h; OnDone = $OnDone })
 }
 
+# Where things stand, for the update card in Settings and the timing below.
+$Script:UpdPhase    = ""       # "", check, get
+$Script:UpdError    = ""       # "", check, verify, install: how the last try ended
+$Script:UpdOkAt     = $null    # last time the check got an answer
+$Script:UpdSkipped  = ""       # a newer version that had to be undone on this PC
+$Script:UpdRetry    = $false   # ...and is offered again because they asked
+$Script:UpdWanted   = $false   # they clicked, so it goes ahead during a focus session too
+$Script:UpdBusyAt   = [DateTime]::MinValue
+$Script:UpdFails    = 0
+$Script:UpdGetFails = 0
+$Script:AutoInstallPending = $false
+
+function Set-UpdPhase([string]$phase, [string]$err = "") {
+    $Script:UpdPhase = $phase; $Script:UpdError = $err
+    Show-UpdateState
+}
+
 function Check-Update([switch]$Manual) {
-    $Script:UpdCheckedAt = Get-Date
     if ($Script:UpdBusy) { return }
-    $Script:UpdBusy = $true
+    $Script:UpdBusy = $true; $Script:UpdBusyAt = Get-Date
     $Script:UpdManual = [bool]$Manual
+    Set-UpdPhase "check"
     Start-UpdateJob "updcheck" @() { param($m) On-UpdateCheck $m["updcheck"] }
 }
 function On-UpdateCheck($r) {
     $Script:UpdBusy = $false
-    $msg = "Couldn't check for updates right now"
-    if ($r -and $r.Ok) {
-        $rel = Read-Release ([string]$r.Data)
-        $skip = ""; try { $skip = ([string](Get-Content $SkipPath -TotalCount 1 -ErrorAction Stop)).Trim() } catch { }
-        if (-not $rel) { $msg = "The update couldn't be verified, so it was left alone" }
-        elseif ([version]$rel.Version -le [version]$Script:Version) {
-            $Script:UpdateAvail = $null
-            $msg = "You have the latest version ($($Script:Version))"
-        } elseif ($rel.Version -eq $skip -and -not $Script:UpdManual) {
-            $Script:UpdateAvail = $null       # had to be undone here once; the next release is tried again
-        } else {
-            $Script:UpdateAvail = $rel
-            $msg = "Version $($rel.Version) is ready to install"
-            if (-not $Script:UpdManual) {
-                if ($Script:Cfg.AutoUpdate -and -not (Test-Path (Join-Path $ScriptDir ".git"))) {
-                    $Script:AutoInstallPending = $true      # installs itself, no click needed
-                } elseif ($Script:UpdNotified -ne $rel.Version) {
-                    $Script:UpdNotified = $rel.Version
-                    Show-Balloon "Widget update: v$($rel.Version)" "$($rel.Notes) Click the Update pill on the widget to install." "update"
-                }
-            }
-            Render
+    $rel = if ($r -and $r.Ok) { Read-Release ([string]$r.Data) } else { $null }
+    if (-not $rel) {
+        # Not online yet, or a whole office asking GitHub at once: again in
+        # 10-20 minutes, then less and less often - not hours later.
+        $Script:UpdFails++
+        $Script:UpdNextAt = (Get-Date).AddMinutes([Math]::Min(120.0, 5 * [Math]::Pow(2, $Script:UpdFails)) + (Get-Random -Minimum 0 -Maximum 10))
+        Set-UpdPhase "" $(if ($r -and $r.Ok) { "verify" } else { "check" })
+        return
+    }
+    $Script:UpdFails = 0
+    $Script:UpdOkAt = Get-Date
+    $Script:UpdNextAt = (Get-Date).AddMinutes(180 + (Get-Random -Minimum 0 -Maximum 30))
+    $Script:UpdSkipped = ""; $Script:UpdRetry = $false; $Script:AutoInstallPending = $false
+    $skip = ""; try { $skip = ([string](Get-Content $SkipPath -TotalCount 1 -ErrorAction Stop)).Trim() } catch { }
+    if ([version]$rel.Version -le [version]$Script:Version) { $Script:UpdateAvail = $null }
+    elseif ($rel.Version -eq $skip -and -not $Script:UpdManual) {
+        $Script:UpdateAvail = $null       # had to be undone here once; the next release is tried again
+        $Script:UpdSkipped = $rel.Version
+    } else {
+        $Script:UpdateAvail = $rel
+        $Script:UpdRetry = ($rel.Version -eq $skip)
+        if (Test-AutoInstall) { $Script:AutoInstallPending = $true }      # installs itself, no click needed
+        elseif (-not $Script:UpdManual -and $Script:UpdNotified -ne $rel.Version) {
+            $Script:UpdNotified = $rel.Version
+            Show-Balloon "Widget update: v$($rel.Version)" "$($rel.Notes) Click the Update pill on the widget to install." "update"
         }
     }
-    if ($Script:HubOpen -and $Script:Hub.UpdLabel -and -not $Script:Hub.UpdLabel.IsDisposed) { $Script:Hub.UpdLabel.Text = $msg }
+    Set-UpdPhase ""
+    Render
+}
+function Test-AutoInstall { return ($Script:Cfg.AutoUpdate -and $Script:UpdateAvail -and -not $Script:UpdRetry -and -not (Test-Path (Join-Path $ScriptDir ".git"))) }
+
+# Once a second: look for a new version (a minute or two after the start, then
+# every three hours) and install a waiting one at a good moment.
+function Update-Tick($now) {
+    if ($Script:UpdBusy -and -not $Script:UpdHeld -and ($now - $Script:UpdBusyAt).TotalMinutes -gt 20) {
+        Write-Log "An update request never came back; starting over"
+        $Script:UpdBusy = $false; $Script:UpdNextAt = $now
+    }
+    if ($now -ge $Script:UpdNextAt) { Check-Update }
+    if ($Script:UpdHeld) {
+        if (($Script:UpdWanted -or $Script:Cfg.AutoUpdate) -and (Test-CanRestart)) { On-UpdateDownloaded $Script:UpdHeld }
+    } elseif ($Script:AutoInstallPending -and $Script:Cfg.AutoUpdate -and (Test-CanRestart)) { Install-Update -Auto }
 }
 
 # Never restart in the middle of something: a window or dialog open, a request
@@ -161,23 +196,34 @@ function On-UpdateCheck($r) {
 function Test-CanRestart {
     if ($Script:HubOpen -or $Script:PickerOpen -or $Script:ActionBusy -or $Script:ClockBusy -or $Script:Dragging -or
         $Script:ScreenLocked -or $Script:LockResume -or $menu.Visible) { return $false }
+    if ($Script:FocusPhase -and -not $Script:UpdWanted) { return $false }      # a restart would end their focus session
     foreach ($f in [System.Windows.Forms.Application]::OpenForms) { if ($f.Modal) { return $false } }
     return $true
 }
 $Script:UpdHeld = $null      # downloaded, waiting for a good moment
 
-function Install-Update {
+function Install-Update([switch]$Auto) {
     if (Test-Path (Join-Path $ScriptDir ".git")) {
         Show-Message "Update" "This is the development copy. Use tools\release.ps1 there; installed copies update themselves." | Out-Null
         return
     }
+    if (-not $Auto) { $Script:UpdWanted = $true }
     if ($Script:UpdBusy -or -not $Script:UpdateAvail) { return }
-    $Script:UpdBusy = $true
+    $Script:UpdWanted = -not $Auto
+    $Script:AutoInstallPending = $false
+    $Script:UpdBusy = $true; $Script:UpdBusyAt = Get-Date
     Set-Toast "Updating..." 180
+    Set-UpdPhase "get"
     Start-UpdateJob "updget" $Script:UpdateAvail.Files { param($m) On-UpdateDownloaded $m["updget"] }
 }
 function On-UpdateDownloaded($r) {
-    if ($r -and $r.Ok -and -not (Test-CanRestart)) { $Script:UpdHeld = $r; Set-Toast "" 0; return }
+    if ($r -and $r.Ok -and -not (Test-CanRestart)) {
+        $Script:UpdHeld = $r; Set-Toast "" 0; Set-UpdPhase ""
+        # they asked for it on the update page: close that window, and it goes on
+        if ($Script:UpdWanted -and $Script:HubOpen -and $Script:Hub.PageName -eq "account" -and
+            @([System.Windows.Forms.Application]::OpenForms | Where-Object { $_.Modal }).Count -eq 1) { $Script:Hub.Form.Close() }
+        return
+    }
     $Script:UpdHeld = $null
     $Script:UpdBusy = $false
     $dir = if ($r) { [string]$r.Data } else { "" }
@@ -203,14 +249,18 @@ function On-UpdateDownloaded($r) {
         Write-Log "Updated from $($Script:Version) to $($rel.Version)"
         Remove-UpdateTemp $dir
         Remove-Item $StartedPath -Force -ErrorAction SilentlyContinue
-        Restart-Widget
+        Restart-Widget "-Updated"
         if ($kept) { Start-Hidden (Join-Path $PreviousDir "EverhourWidget.ps1") "-WatchUpdate $($rel.Version)" }
     } catch {
         Set-Toast "Update postponed" 6 -IsError
         Write-Log "Update not installed: $($_.Exception.Message)"
         if ($dir) { Remove-UpdateTemp $dir }
-        # often just a release still spreading to the download servers: look again in half an hour
-        $Script:UpdCheckedAt = (Get-Date).AddHours(-5.5)
+        # often just a release still spreading to the download servers: look
+        # again in about half an hour, then less and less often
+        $Script:UpdGetFails++
+        $Script:UpdNextAt = (Get-Date).AddMinutes([Math]::Min(360.0, 10 * [Math]::Pow(2, $Script:UpdGetFails)) + (Get-Random -Minimum 0 -Maximum 20))
+        $Script:UpdWanted = $false
+        Set-UpdPhase "" "install"
     }
 }
 # The installed copy as it is now, next to it: what -WatchUpdate goes back to.
@@ -238,9 +288,9 @@ function Clear-OldUpdateTemp {
             Where-Object { $_.LastWriteTime -lt (Get-Date).AddHours(-1) } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     } catch { }
 }
-function Restart-Widget {
+function Restart-Widget([string]$extraArgs = "") {
     try { $Script:Mutex.ReleaseMutex() } catch { }
-    Start-Hidden $ScriptPath
+    Start-Hidden $ScriptPath $extraArgs
     $form.Close()
 }
 # Once a version has been up and drawing for a few seconds it says so, which

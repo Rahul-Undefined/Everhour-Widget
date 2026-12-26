@@ -52,11 +52,7 @@ $uiTimer.Add_Tick({
     Check-Focus
     if (($now - $Script:StartedAt).TotalSeconds -gt 20) { Ensure-Assets }
     Report-Start
-    # look for a new version shortly after start, then every 6 hours
-    if (($now - $Script:StartedAt).TotalSeconds -gt $Script:UpdFirstWait -and ($now - $Script:UpdCheckedAt).TotalHours -ge 6) { Check-Update }
-    if (($Script:AutoInstallPending -or $Script:UpdHeld) -and (Test-CanRestart)) {
-        if ($Script:UpdHeld) { On-UpdateDownloaded $Script:UpdHeld } else { $Script:AutoInstallPending = $false; Install-Update }
-    }
+    Update-Tick $now
 
     if ($notify.Visible -and $now -gt $Script:NotifyHideAt) { $notify.Visible = $false }
     if (-not $Script:Cfg.Animations) {
@@ -116,6 +112,7 @@ $form.Add_Shown({
     $Script:Ready = $true
     Apply-Theme
     Place-Form
+    if ($Updated) { Set-Toast "Updated to version $($Script:Version)" 8 }
     Render
     if (-not $NoAutoInstall) {
         Register-AppsEntry

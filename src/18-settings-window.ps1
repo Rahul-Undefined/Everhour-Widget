@@ -24,6 +24,7 @@ function Toggle-Cfg([string]$key) {
     }
     Set-Cfg $key (-not [bool]$Script:Cfg[$key])
     if ($key -eq "HotkeyEnabled") { Register-Hotkey }
+    if ($key -eq "AutoUpdate") { $Script:AutoInstallPending = [bool](Test-AutoInstall); Show-UpdateState }
     if ($key -eq "AutoHide" -and -not $Script:Cfg.AutoHide) { Show-FromHide }
     if ($key -eq "ClockInOut") { $Script:ClockAt = [DateTime]::MinValue; if ($Script:Cfg.ClockInOut) { Request-Poll -Force } else { Render } }
 }
@@ -1079,34 +1080,147 @@ function Ensure-Assets([switch]$Force) {
     } })
 }
 
+# The update card: what's going on, and the one button that fits.
+function Get-UpdateInfo {
+    $v = $Script:Version
+    $c = @{ Icon = "ok"; Title = "You're up to date"; Sub = "You have version $v"; Body = ""; Button = "Check for updates"; Primary = $false }
+    $new = if ($Script:UpdateAvail) { "Version $($Script:UpdateAvail.Version)" } else { "" }
+    if ($Script:UpdPhase -eq "check") { $c.Icon = "busy"; $c.Title = "Checking for updates..."; $c.Button = "" }
+    elseif ($Script:UpdPhase -eq "get") {
+        $c.Icon = "busy"; $c.Title = "Downloading version $($Script:UpdateAvail.Version)..."; $c.Button = ""
+        $c.Body = "The widget restarts by itself when it's done. Your timer keeps running."
+    } elseif ($Script:UpdHeld) {
+        $c.Icon = "get"; $c.Title = "$new is downloaded"; $c.Body = "It installs as soon as you close this window."
+        $c.Button = "Restart and install"; $c.Primary = $true
+    } elseif ($Script:UpdError -eq "install") {
+        $c.Icon = "bad"; $c.Title = "The update didn't install"; $c.Sub = "You still have version $v"
+        $c.Body = if ($Script:Cfg.AutoUpdate) { "Nothing was changed. The widget tries again by itself, or you can try now." } else { "Nothing was changed. Try again now, or in a while." }
+        $c.Button = "Try again"; $c.Primary = $true
+    } elseif ($Script:UpdError -eq "verify" -and -not $new) {
+        $c.Icon = "bad"; $c.Title = "The update couldn't be verified"; $c.Body = "Nothing was changed. The widget looks again by itself later."; $c.Button = "Try again"
+    } elseif ($Script:UpdError -and -not $new) {
+        $c.Icon = "off"; $c.Title = "Couldn't check for updates"; $c.Body = "Is this PC online? The widget also keeps trying by itself."; $c.Button = "Try again"
+    } elseif ($new) {
+        $c.Icon = "get"; $c.Title = "$new is ready"; $c.Body = [string]$Script:UpdateAvail.Notes
+        if ($Script:UpdRetry) { $c.Body = "It didn't start on this PC last time, so version $v was put back." }
+        elseif ($Script:AutoInstallPending) { $c.Sub = "Installs when you close this window" }
+        $c.Button = "Download and install"; $c.Primary = $true
+    } elseif ($Script:UpdSkipped) {
+        $c.Icon = "off"; $c.Title = "You have version $v"; $c.Sub = "Version $($Script:UpdSkipped) didn't start on this PC"
+        $c.Body = "So version $v was put back. The next version installs as usual."
+    } elseif ($Script:UpdOkAt) {
+        $at = $Script:UpdOkAt
+        $when = if (((Get-Date) - $at).TotalMinutes -lt 2) { "just now" } elseif ($at.Date -eq (Get-Date).Date) { "at " + $at.ToString("HH:mm") } else { "on " + $at.ToString("d MMM", [Globalization.CultureInfo]::InvariantCulture) }
+        $c.Sub = "Version $v  |  checked $when"
+    } else { $c.Title = "You have version $v"; $c.Sub = "Not checked since the last start" }
+    return $c
+}
+function Use-UpdateButton {
+    if ($Script:UpdHeld) { $Script:UpdWanted = $true; $Script:Hub.Form.Close() }       # goes on within a second
+    elseif ($Script:UpdateAvail) { Install-Update }
+    else { Check-Update -Manual }
+}
+function New-UpdateCard([int]$x, [int]$y) {
+    $p = New-PaintPanel $x $y 352 110
+    $b = New-FlatButton -Text "" -X 14 -Y 58 -W 324 -H 38 -Primary
+    $b.BackColor = $UI.Card; $b.FlatAppearance.MouseOverBackColor = $UI.Card; $b.FlatAppearance.MouseDownBackColor = $UI.Card
+    $b.Add_Click({ Use-UpdateButton })
+    $b.Tag = @{ Hover = $false; Primary = $true }
+    $b.Add_MouseEnter({ $this.Tag.Hover = $true; $this.Invalidate() })
+    $b.Add_MouseLeave({ $this.Tag.Hover = $false; $this.Invalidate() })
+    $b.Add_Paint({      # rounded, like the card it sits in
+        param($s, $e)
+        $g = Start-Paint $e; $t = $s.Tag
+        $g.Clear($UI.Card)
+        $w = $s.Width - 1; $h = $s.Height - 1; $r = [single](Px 9)
+        $edge = if ($s.Focused -and $s.ShowFocusCues) { $UI.Text } elseif ($t.Primary) { $null } else { $UI.Line }
+        $fill = if ($t.Primary) { if ($t.Hover) { $UI.AccentH } else { $UI.Accent } } elseif ($t.Hover) { $UI.Sel } else { $UI.Card }
+        if ($edge) { Fill-Round $g $edge 0 0 $w $h $r; $o = [single](Px 1.2); Fill-Round $g $fill $o $o ($w - 2 * $o) ($h - 2 * $o) ($r - $o) }
+        else { Fill-Round $g $fill 0 0 $w $h $r }
+        Draw-UiText $g $s.Text $(if ($t.Primary) { $FontUIBold } else { $FontUI }) $(if ($t.Primary) { $UI.OnAccent } else { $UI.Text }) $s.ClientRectangle "Center"
+    })
+    $p.Controls.Add($b)
+    $p.Tag = @{ Btn = $b; Info = $null }
+    $p.Add_Paint({
+        param($s, $e)
+        $g = Start-Paint $e; $c = $s.Tag.Info
+        if (-not $c) { return }
+        Fill-Round $g $UI.Card 0 0 ($s.Width - 1) ($s.Height - 1) (Px 12)
+        $col = switch ($c.Icon) { "bad" { $UI.Danger } "off" { $UI.Muted } default { $UI.Accent } }
+        $cx = [single](Px 32); $cy = [single](Px 30); $u = [single](Px 1)
+        Fill-Circle $g (Mix $UI.Card $col 0.2) $cx $cy ([single](Px 17))
+        $pen = New-Object System.Drawing.Pen($col, ([single](Px 2.2)))
+        $pen.StartCap = "Round"; $pen.EndCap = "Round"; $pen.LineJoin = "Round"
+        $pts = { param($a) , [System.Drawing.PointF[]]@($a | ForEach-Object { New-Object System.Drawing.PointF(($cx + $_[0] * $u), ($cy + $_[1] * $u)) }) }
+        switch ($c.Icon) {
+            "ok"    { $g.DrawLines($pen, (& $pts @(@(-6, 0.5), @(-2, 4.5), @(6.5, -4.5)))) }
+            "get"   { $g.DrawLines($pen, (& $pts @(@(0, -7), @(0, 3)))); $g.DrawLines($pen, (& $pts @(@(-4, -1), @(0, 3), @(4, -1)))); $g.DrawLines($pen, (& $pts @(@(-6, 7), @(6, 7)))) }
+            "busy"  { $g.DrawArc($pen, ($cx - 8 * $u), ($cy - 8 * $u), (16 * $u), (16 * $u), [single](($Script:Hub.Clock.Elapsed.TotalSeconds * 300) % 360), 250) }
+            default { $g.DrawLines($pen, (& $pts @(@(0, -7), @(0, 1.5)))); Fill-Circle $g $col $cx ($cy + 6.5 * $u) ([single](1.6 * $u)) }
+        }
+        $pen.Dispose()
+        $tx = Px 60; $tw = $s.Width - $tx - (Px 12)
+        Draw-UiText $g $c.Title $FontUIBold $UI.Text (New-Object System.Drawing.Rectangle($tx, (Px 9), $tw, (Px 22)))
+        Draw-UiText $g $c.Sub $FontUI $UI.Muted (New-Object System.Drawing.Rectangle($tx, (Px 30), $tw, (Px 22)))
+        if ($c.Body) {
+            [System.Windows.Forms.TextRenderer]::DrawText($g, $c.Body, $FontUI, (New-Object System.Drawing.Rectangle((Px 14), (Px 60), ($s.Width - (Px 28)), ($s.Tag.Btn.Top - (Px 60)))), $UI.Text,
+                ([System.Windows.Forms.TextFormatFlags]::WordBreak -bor [System.Windows.Forms.TextFormatFlags]::NoPrefix))
+        }
+        if ($c.Icon -eq "busy") {
+            # a light running along where the button was
+            $bw = $s.Width - (Px 28); $by = $s.Tag.Btn.Top + (Px 17); $lw = $bw * 0.3
+            Fill-Round $g $UI.Line (Px 14) $by $bw (Px 4) (Px 2)
+            $f = 0.5 - 0.5 * [Math]::Cos($Script:Hub.Clock.Elapsed.TotalSeconds * 2.6)
+            Fill-Round $g $UI.Accent ((Px 14) + ($bw - $lw) * $f) $by $lw (Px 4) (Px 2)
+        }
+    })
+    return $p
+}
+# Shows the current state; what's below the card moves along with its height.
+function Show-UpdateState {
+    if (-not $Script:HubOpen -or -not $Script:Hub) { return }
+    $p = $Script:Hub.UpdCard
+    if (-not $p -or $p.IsDisposed) { return }
+    $c = Get-UpdateInfo; $b = $p.Tag.Btn; $p.Tag.Info = $c
+    $top = 64
+    if ($c.Body) {
+        $sz = [System.Windows.Forms.TextRenderer]::MeasureText($c.Body, $FontUI, (New-Object System.Drawing.Size((Px 324), 0)), ([System.Windows.Forms.TextFormatFlags]::WordBreak -bor [System.Windows.Forms.TextFormatFlags]::NoPrefix))
+        $top += [int][Math]::Ceiling($sz.Height / $Script:Scale) + 8
+    }
+    $b.Text = $c.Button; $b.Visible = [bool]$c.Button; $b.Top = Px $top
+    $b.Tag.Primary = $c.Primary; $b.Invalidate()
+    $bottom = $p.Bottom; $d = (Px ($top + 52)) - $p.Height
+    if ($d -ne 0) {
+        $p.Height += $d
+        if ($p.Parent) { foreach ($o in $p.Parent.Controls) { if ($o -ne $p -and $o.Top -ge $bottom) { $o.Top += $d } } }
+    }
+    $p.Invalidate()
+}
+
 function Build-Page-account($p) {
     $H = $Script:Hub
     $y = 4
+    [void](Add-HubCtrl $p (New-Caps "Updates" 24 $y)); $y += 22
+    $H.UpdCard = New-UpdateCard 24 $y
+    [void](Add-HubCtrl $p $H.UpdCard)
+    Show-UpdateState
+    $y = Below $H.UpdCard 10
+    [void](Add-HubCtrl $p (New-HubToggle "Install updates automatically" "AutoUpdate" 24 $y 352 "Recommended. Your settings and timer are kept.")); $y += 58
+    [void](Add-HubCtrl $p (New-Caps "Account" 24 $y)); $y += 22
     $who = if ($Script:LastError -eq "AUTH") { "Your API token was rejected" } elseif ($Script:UserName) { "Connected as $($Script:UserName)" } else { "Connected to Everhour" }
     $H.AcctLabel = New-Label $who 24 $y 352 22 $FontUIBold $(if ($Script:LastError -eq "AUTH") { $UI.Danger } else { $UI.Text })
     [void](Add-HubCtrl $p $H.AcctLabel); $y += 30
-    [void](Add-HubCtrl $p (New-NavRow "Change API token" $null "connect" 24 $y)); $y += 52
-    [void](Add-HubCtrl $p (New-ActionRow "Test connection" { Hub-TestConnection } 24 $y)); $y += 52
-    [void](Add-HubCtrl $p (New-NavRow "How to use the widget" { "3-minute tour" } "tour" 24 $y)); $y += 52
-    [void](Add-HubCtrl $p (New-ActionRow "Run the setup guide again" { $Script:Hub.RunSetup = $true; $Script:Hub.Form.Close() } 24 $y)); $y += 52
-    [void](Add-HubCtrl $p (New-ActionRow "Open log folder" { Start-Process explorer.exe $ConfigDir } 24 $y)); $y += 62
-    [void](Add-HubCtrl $p (New-Caps "Updates" 24 $y)); $y += 22
-    $upd = if ($Script:UpdateAvail) { "Version $($Script:UpdateAvail.Version) is ready to install" } else { "You have version $($Script:Version)" }
-    $H.UpdLabel = New-Label $upd 24 $y 352 22 $FontUI $UI.Text
-    [void](Add-HubCtrl $p $H.UpdLabel); $y += 28
-    if ($Script:UpdateAvail) {
-        [void](Add-HubCtrl $p (New-ActionRow "Install the update now" { $Script:Hub.After = { Install-Update }; $Script:Hub.Form.Close() } 24 $y)); $y += 52
-    }
-    [void](Add-HubCtrl $p (New-ActionRow "Check for updates" { $Script:Hub.UpdLabel.Text = "Checking..."; Check-Update -Manual } 24 $y)); $y += 52
-    [void](Add-HubCtrl $p (New-HubToggle "Install updates automatically" "AutoUpdate" 24 $y)); $y += 54
-    [void](Add-HubCtrl $p (New-Caps "Remove" 24 $y)); $y += 22
+    [void](Add-HubCtrl $p (New-NavRow "Change API token" $null "connect" 24 $y)); $y += 50
+    [void](Add-HubCtrl $p (New-ActionRow "Test connection" { Hub-TestConnection } 24 $y)); $y += 50
+    [void](Add-HubCtrl $p (New-ActionRow "Run the setup guide again" { $Script:Hub.RunSetup = $true; $Script:Hub.Form.Close() } 24 $y)); $y += 50
+    [void](Add-HubCtrl $p (New-ActionRow "Open log folder" { Start-Process explorer.exe $ConfigDir } 24 $y)); $y += 60
     [void](Add-HubCtrl $p (New-ActionRow "Uninstall the widget..." {
         # a separate process asks first, then closes this one and cleans up
         $target = if (Test-Path (Join-Path $InstallDir "EverhourWidget.ps1")) { Join-Path $InstallDir "EverhourWidget.ps1" } else { $ScriptPath }
         Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$target`" -Uninstall" -WindowStyle Hidden
-    } 24 $y)); $y += 52
+    } 24 $y)); $y += 47
     $sp = New-PaintPanel 0 $y 1 1; [void](Add-HubCtrl $p $sp)
-    return "Account"
+    return "Account and updates"
 }
 function Build-Page-focus($p) {
     $H = $Script:Hub
@@ -1385,6 +1499,7 @@ function Hub-Tick {
     }
     Tour-Tick
     $H.Frame++
+    if ($Script:UpdPhase -and $H.UpdCard -and -not $H.UpdCard.IsDisposed) { $H.UpdCard.Invalidate() }
     if ($H.Frame % 30 -eq 0) { Watch-ForToken }
     if ($Script:DlgDrag) { $H.MoveTo = $null; $H.Aside = $false }      # they put it where they want it
     elseif ($null -ne $H.MoveTo) {

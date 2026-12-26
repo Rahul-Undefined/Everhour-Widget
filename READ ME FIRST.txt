@@ -162,4 +162,5 @@ UPDATES
 The widget updates itself: a new version installs on its own, and your
 settings and token are kept. Only updates signed by the maker are accepted,
 and if a new version does not start properly the previous one comes back.
-Rather decide yourself? Turn it off in Settings -> Account and updates.
+To look yourself: Settings -> Account and updates -> Check for updates.
+Rather decide yourself? Turn automatic updates off on the same page.

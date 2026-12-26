@@ -1,4 +1,4 @@
 {
     "version":  "9.9",
-    "notes":  "Only the task named Break Time counts as a break, and time is never added twice when the connection drops."
+    "notes":  "Only the task named Break Time is a break, time is never added twice, and updates have a new page with a Download button."
 }

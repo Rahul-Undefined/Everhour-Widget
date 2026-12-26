@@ -117,7 +117,7 @@ Run **`Make Team Package.bat`**. A window asks once for the company's answers �
 
 ### Updating
 
-- **Version 8 and later:** with *Install updates automatically* on (the default), a new version installs itself shortly after start-up or within a few hours — no clicks. With it off, an **Update to v…** pill appears on the widget; click it to install. Settings and token are always kept.
+- **Version 8 and later:** with *Install updates automatically* on (the default), a new version installs itself shortly after start-up or within about three hours — no clicks. It waits while the screen is locked, a window of the widget is open or a focus session runs; without a connection it tries again after 10–20 minutes. With it off, an **Update to v…** pill appears on the widget; click it to install. **Settings → Account and updates** shows where things stand, with *Check for updates* and *Download and install*. Settings and token are always kept.
 - **Version 7:** shows a *"Widget update"* notification — click it, or right-click → *Install update*.
 - **Coming from version 6 or older** (no updater yet): download the new ZIP (Code → Download ZIP), unzip it, and double-click **`Install Everhour Widget.cmd`** once. It replaces the old copy and keeps your settings. From then on updates are automatic.
 - **What an update is checked for:** `assets/release.json` lists every file with its SHA-256 fingerprint and is signed with the maintainer's private key; the widget carries only the public half. A wrong signature, a changed file or an older version is refused. Versions up to 9.7 did not check this yet, so the step to 9.8 is the last unsigned one.
@@ -173,6 +173,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-guide.ps1
 
 # Set the version, build, fingerprint and sign; then commit and push to main
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\release.ps1 -Version 9.9 -Notes "What changed"
+
+# Before the push: would every widget accept the last commit? After it, with -Online: does GitHub serve it?
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-release.ps1
 ```
+
+The repository's name, its `main` branch and its being public are part of the update address inside every installed widget: renaming it or making it private stops updates for everyone.
 
 Releases are signed with a certificate in the maintainer's Windows certificate store. **Back it up** with `tools\Backup signing key.bat`: without that key no installed widget can ever be updated again.

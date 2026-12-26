@@ -186,6 +186,7 @@ if ($RenderPreview) {
     [void]$Script:CapQueue.Dequeue()      # setup starts on its first page by itself
     $ct.Start()
     Show-Hub "setup" | Out-Null
+    $Script:UpdOkAt = Get-Date
     foreach ($pg in @("tour", "appearance", "behaviour", "focusbreaks", "workday", "favourites", "advanced", "account")) { $Script:CapQueue.Enqueue("settings:$pg") }
     $ct.Start()
     Show-Hub "settings" | Out-Null

@@ -33,6 +33,7 @@ param(
     [switch]$AtLogon,          # started at sign-in: if already running, stay quiet
     [switch]$BuildShare,       # make the "Share" folder + zip for other laptops
     [switch]$BuildTeam,        # the same, after asking for the team's own settings
+    [switch]$Updated,          # started by the version before, right after an update (keep: older versions pass it)
     [string]$WatchUpdate,      # run from the kept previous copy: undo an update that won't start
     [string]$RenderPreview,    # folder: draws sample widget images there and exits
     [string]$PreviewSet = "all" # which: all, widget, pages, team, bench
