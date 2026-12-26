@@ -19,7 +19,7 @@ No admin rights. One PowerShell script, a few launchers and some open-source fon
 | <img src="docs/wide-stopped.png" width="300"> | **No timer running** — the whole widget turns red, a red dot circles the edge, and the timer counts how long you've been off. |
 | <img src="docs/wide-clockedout.png" width="300"> | **Clocked out** — calm night blue with a clock button. Nothing counts and nothing turns red until you clock in again. |
 
-A task counts as a break when its name contains words you choose (e.g. "break", "lunch"); the allowance is 1 hour a day by default.
+Only the task named exactly **Break Time** counts as a break (capitals, spaces and dashes don't matter; another name can be set in Settings → Breaks). A task like *Cost breakdown* is work. The allowance is 1 hour a day by default.
 
 ## Three shapes, plus auto-hide
 
@@ -45,7 +45,7 @@ The list on the widget has two groups, **Today** and **This week** — click a h
 
 If you use Everhour timecards, the widget clocks you in and out: the **Clock in / Clock out** button sits next to *Stop* (a gear takes Settings' place), and it's in the right-click menu too. Clocking out stops a running timer first. While you're clocked out the widget rests — no red, no "off for" counter — and once you clock in, the time off counts from that moment. Clock in from the Everhour website or app and the widget follows within about 15 seconds. Turn it off in Settings → Widget → *Clock in / clock out*.
 
-**Screen lock = break.** Lock the screen (Win+L, or Windows locking it) while you're clocked in and working, and the timer switches to your break task with the note *Screen inactive* — so exactly the locked time counts as break. Unlock and your task starts again, with its note. Clocked out, already on a break or no timer running: locking changes nothing. Meetings and other work that carries on with the laptop locked or shut stay on their task: anything whose name or note has *meeting, call, sync, standup, interview, training, workshop, webinar, presentation, demo, 1:1, client visit, site visit, offline* (edit the list in Settings → Breaks), and anything while a call (Teams, Zoom, Meet...) is using the microphone. On accounts without timecards your work hours decide. The break task is the one you last used, or found by your break words; Settings → Focus and breaks → *Break when the screen locks*.
+**Screen lock = break.** Lock the screen (Win+L, or Windows locking it) while you're clocked in and working, and the timer switches to your break task with the note *Screen inactive* — so exactly the locked time counts as break. Unlock and your task starts again, with its note. Clocked out, already on a break or no timer running: locking changes nothing. Meetings and other work that carries on with the laptop locked or shut stay on their task: anything whose name or note has *meeting, call, sync, standup, interview, training, workshop, webinar, presentation, demo, 1:1, client visit, site visit, offline* (edit the list in Settings → Breaks), and anything while a call (Teams, Zoom, Meet...) is using the microphone. On accounts without timecards your work hours decide. The break task is found by its name, *Break Time*; Settings → Focus and breaks → *Break when the screen locks*.
 
 <img src="docs/large-clockedout.png" alt="Clocked out" width="260">
 

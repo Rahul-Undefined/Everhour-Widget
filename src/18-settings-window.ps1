@@ -658,10 +658,13 @@ function Update-WorkHoursFromWheels {
 }
 
 function Build-Page-breaks($p) {
-    $y = Add-Hero $p "Breaks" "Tasks whose name contains these words count as a break. Past your daily allowance, the widget turns red."
-    [void](Add-HubCtrl $p (New-Caps "Break tasks contain" 24 $y)); $y += 22
-    $tb = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "break, lunch"
-    $tb.Add_Leave({ $Script:Cfg.BreakKeywords = $this.Text.Trim(); Save-Config; Apply-Theme })
+    $y = Add-Hero $p "Breaks" "Time on this task counts as your break. Past your daily allowance, the widget turns red."
+    [void](Add-HubCtrl $p (New-Caps "Break task (exact name)" 24 $y)); $y += 22
+    $tb = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "Break Time"
+    $tb.Add_Leave({
+        if (-not $this.Text.Trim()) { $this.Text = "Break Time" }
+        $Script:Cfg.BreakKeywords = $this.Text.Trim(); Repair-BreakTask; Save-Config; Apply-Theme
+    })
     $tb.Add_TextChanged({ $Script:Cfg.BreakKeywords = $this.Text.Trim() })
     [void](Add-HubCtrl $p $tb)
     $y += 40
@@ -1114,7 +1117,7 @@ function Build-Page-focus($p) {
     [void](Add-HubCtrl $p (New-Caps "Then a break of" 24 $y)); $y += 22
     $ch = Add-HubCtrl $p (New-Chips @(@{ L = "None"; V = 0 }, @{ L = "5 min"; V = 5 }, @{ L = "10 min"; V = 10 }, @{ L = "15 min"; V = 15 }) 24 $y 352 { [int]$Script:Cfg.FocusBreakMinutes } { param($v) Set-Cfg "FocusBreakMinutes" ([int][Math]::Min(60, $v)) } "min")
     $y = Below $ch
-    $bt = if ($Script:Cfg.BreakTaskName) { "Uses '$($Script:Cfg.BreakTaskName)'" } else { "Start your break task once and it's remembered" }
+    $bt = if ($Script:Cfg.BreakTaskName) { "Uses '$($Script:Cfg.BreakTaskName)'" } else { "Looks for your task '$($Script:Cfg.BreakKeywords)'" }
     [void](Add-HubCtrl $p (New-HubToggle "Switch to my break task and back" "FocusAutoBreak" 24 $y 352 $bt)); $y += 62
     $b = New-FlatButton -Text "Start a focus session now" -X 24 -Y $y -W 352 -H 42 -Primary
     $b.Add_Click({ $Script:Hub.After = { Start-Focus 0 }; $Script:Hub.Form.Close() })

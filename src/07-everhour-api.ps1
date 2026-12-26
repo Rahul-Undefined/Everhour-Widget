@@ -13,8 +13,18 @@ $Script:ApiWorker = {
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch { }
+    # A request can depend on the ones before it in the same batch:
+    #   Need    only sent if the one before it worked
+    #   Only    only sent while this task is the running one ("none": no task)
+    #   Unless  not sent, but fine, when this task is running already
+    # Only and Unless go by a GET /timers/current earlier in the batch.
+    $now = $null; $nowId = ""; $nowAt = $null; $failed = $false
     foreach ($rq in $Requests) {
-        $res = [pscustomobject]@{ Name = $rq.Name; Ok = $false; Code = 0; Data = $null; Error = ""; At = $null; Wait = 0 }
+        $res = [pscustomobject]@{ Name = $rq.Name; Ok = $false; Code = 0; Data = $null; Error = ""; At = $null; Wait = 0; Skipped = $false }
+        if ($rq.Need -and $failed) { $res.Code = -1; $res.Error = "not sent"; $res; continue }
+        if ($rq.Unless -and $nowId -eq $rq.Unless) { $res.Ok = $true; $res.Code = 200; $res.Data = $now; $res.At = $nowAt; $res.Skipped = $true; $res; continue }
+        if ($rq.Only -and $nowId -ne $rq.Only) { $res.Code = -2; $res.Data = $now; $res.At = $nowAt; $res.Error = "the timer changed"; $failed = $true; $res; continue }
+        if ($rq.Pause) { Start-Sleep -Seconds $rq.Pause }
         $t0 = [DateTime]::Now
         try {
             # no redirects: the key must never travel to another address
@@ -45,6 +55,11 @@ $Script:ApiWorker = {
         }
         # the server read its clock about half-way through the round trip
         $res.At = $t0.AddTicks([long](([DateTime]::Now - $t0).Ticks / 2))
+        $failed = -not $res.Ok
+        if ($rq.Path -eq "/timers/current" -and $rq.Method -eq "Get" -and $res.Ok) {
+            $now = $res.Data; $nowAt = $res.At
+            $nowId = if (-not $now -or $now.status -ne "active") { "" } elseif ($now.task -and $now.task.id) { [string]$now.task.id } else { "none" }
+        }
         $res
     }
 }.ToString()
@@ -55,7 +70,7 @@ function Invoke-Api {
     $reqs = @(foreach ($r in $Requests) {
         $method = "Get"; if ($r.Method) { $method = $r.Method }
         $body = $null; if ($null -ne $r.Body) { $body = $r.Body | ConvertTo-Json -Depth 5 -Compress }
-        @{ Name = $r.Name; Path = $r.Path; Method = $method; Body = $body }
+        @{ Name = $r.Name; Path = $r.Path; Method = $method; Body = $body; Need = $r.Need; Only = $r.Only; Unless = $r.Unless; Pause = $r.Pause }
     })
     $ps = [powershell]::Create()
     $ps.RunspacePool = $Script:Pool
@@ -72,7 +87,7 @@ $Script:FailLogged   = @{}        # the same failure is logged once in ten minut
 
 function Note-ApiResult($r) {
     if ($r.Name -eq "timer") { if ($r.Ok) { $Script:FailRun = 0 } else { $Script:FailRun++ } }
-    if ($r.Ok) { return }
+    if ($r.Ok -or $r.Code -lt 0) { return }      # below zero: never sent
     if ($r.Code -eq 429) {
         # Back off in memory only, for as long as Everhour asks. v3 wrote a
         # slower refresh into the config and never undid it.

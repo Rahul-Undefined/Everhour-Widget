@@ -42,7 +42,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Security
 
-$Script:Version = "9.8"
+$Script:Version = "9.9"
 
 $ConfigDir    = Join-Path $env:APPDATA "EverhourWidget"
 $ConfigPath   = Join-Path $ConfigDir "config.json"
@@ -875,7 +875,7 @@ if ($Setup) {
 #  CONFIG
 # ===========================================================================
 $Script:Defaults = [ordered]@{
-    ConfigVersion       = 7
+    ConfigVersion       = 8
     ApiKey              = ""      # legacy plain-text key; migrated to ApiKeyProtected
     ApiKeyProtected     = ""
     OnboardingDone      = $false
@@ -900,7 +900,7 @@ $Script:Defaults = [ordered]@{
     Animations          = $true
     EdgeLights          = $true
     RedWhenStopped      = $true
-    BreakKeywords       = "break, lunch"
+    BreakKeywords       = "Break Time"    # the break task's exact name (more than one: commas)
     BreakLimitMinutes   = 60
     AlwaysOnTop         = $false
     HideFromCapture     = $true   # invisible in screen shares / screenshots
@@ -992,7 +992,7 @@ function Merge-Team($cfg, $team, [bool]$fresh) {
 function Read-Config {
     $cfg = [ordered]@{}
     foreach ($k in $Script:Defaults.Keys) { $cfg[$k] = $Script:Defaults[$k] }
-    $ver = 7
+    $ver = 8
     # the settings file, or yesterday's copy if a power cut left it unreadable
     $saved = $null
     foreach ($f in @($ConfigPath, "$ConfigPath.bak")) {
@@ -1034,7 +1034,12 @@ function Read-Config {
         # v8.7: closer to real time - the old 20 s default refresh becomes 10 s
         if ([int]$cfg.RefreshSeconds -eq 20) { $cfg.RefreshSeconds = 10 }
     }
-    $cfg.ConfigVersion = 7
+    if ($ver -lt 8) {
+        # v9.9: a break is the task with exactly this name. Words found anywhere
+        # in a name made "Cost breakdown" a break too.
+        $cfg.BreakKeywords = "Break Time"
+    }
+    $cfg.ConfigVersion = 8
     $Script:Team = Read-Team
     if ($Script:Team) { Merge-Team $cfg $Script:Team ($null -eq $saved) }
     return $cfg
@@ -1060,7 +1065,8 @@ function Normalize-Config {
     if (-not (Parse-HHmm $c.WorkStart)) { $c.WorkStart = "09:30" }
     if (-not (Parse-HHmm $c.WorkEnd))   { $c.WorkEnd   = "18:30" }
     if ($null -eq $c.WorkDays) { $c.WorkDays = "Mon,Tue,Wed,Thu,Fri" }
-    if ($null -eq $c.BreakKeywords) { $c.BreakKeywords = "break, lunch" }
+    # empty, or the old words (an older team package): the name everyone uses
+    if (([string]$c.BreakKeywords).Trim() -in @("", "break, lunch")) { $c.BreakKeywords = "Break Time" }
     if ($null -eq $c.LockKeepWords) { $c.LockKeepWords = $Script:Defaults.LockKeepWords }
     try { $c.FocusMinutes      = [int](Limit $c.FocusMinutes 5 180) }      catch { $c.FocusMinutes = 25 }
     try { $c.FocusBreakMinutes = [int](Limit $c.FocusBreakMinutes 0 60) }  catch { $c.FocusBreakMinutes = 5 }
@@ -1351,8 +1357,18 @@ $Script:ApiWorker = {
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch { }
+    # A request can depend on the ones before it in the same batch:
+    #   Need    only sent if the one before it worked
+    #   Only    only sent while this task is the running one ("none": no task)
+    #   Unless  not sent, but fine, when this task is running already
+    # Only and Unless go by a GET /timers/current earlier in the batch.
+    $now = $null; $nowId = ""; $nowAt = $null; $failed = $false
     foreach ($rq in $Requests) {
-        $res = [pscustomobject]@{ Name = $rq.Name; Ok = $false; Code = 0; Data = $null; Error = ""; At = $null; Wait = 0 }
+        $res = [pscustomobject]@{ Name = $rq.Name; Ok = $false; Code = 0; Data = $null; Error = ""; At = $null; Wait = 0; Skipped = $false }
+        if ($rq.Need -and $failed) { $res.Code = -1; $res.Error = "not sent"; $res; continue }
+        if ($rq.Unless -and $nowId -eq $rq.Unless) { $res.Ok = $true; $res.Code = 200; $res.Data = $now; $res.At = $nowAt; $res.Skipped = $true; $res; continue }
+        if ($rq.Only -and $nowId -ne $rq.Only) { $res.Code = -2; $res.Data = $now; $res.At = $nowAt; $res.Error = "the timer changed"; $failed = $true; $res; continue }
+        if ($rq.Pause) { Start-Sleep -Seconds $rq.Pause }
         $t0 = [DateTime]::Now
         try {
             # no redirects: the key must never travel to another address
@@ -1383,6 +1399,11 @@ $Script:ApiWorker = {
         }
         # the server read its clock about half-way through the round trip
         $res.At = $t0.AddTicks([long](([DateTime]::Now - $t0).Ticks / 2))
+        $failed = -not $res.Ok
+        if ($rq.Path -eq "/timers/current" -and $rq.Method -eq "Get" -and $res.Ok) {
+            $now = $res.Data; $nowAt = $res.At
+            $nowId = if (-not $now -or $now.status -ne "active") { "" } elseif ($now.task -and $now.task.id) { [string]$now.task.id } else { "none" }
+        }
         $res
     }
 }.ToString()
@@ -1393,7 +1414,7 @@ function Invoke-Api {
     $reqs = @(foreach ($r in $Requests) {
         $method = "Get"; if ($r.Method) { $method = $r.Method }
         $body = $null; if ($null -ne $r.Body) { $body = $r.Body | ConvertTo-Json -Depth 5 -Compress }
-        @{ Name = $r.Name; Path = $r.Path; Method = $method; Body = $body }
+        @{ Name = $r.Name; Path = $r.Path; Method = $method; Body = $body; Need = $r.Need; Only = $r.Only; Unless = $r.Unless; Pause = $r.Pause }
     })
     $ps = [powershell]::Create()
     $ps.RunspacePool = $Script:Pool
@@ -1410,7 +1431,7 @@ $Script:FailLogged   = @{}        # the same failure is logged once in ten minut
 
 function Note-ApiResult($r) {
     if ($r.Name -eq "timer") { if ($r.Ok) { $Script:FailRun = 0 } else { $Script:FailRun++ } }
-    if ($r.Ok) { return }
+    if ($r.Ok -or $r.Code -lt 0) { return }      # below zero: never sent
     if ($r.Code -eq 429) {
         # Back off in memory only, for as long as Everhour asks. v3 wrote a
         # slower refresh into the config and never undid it.
@@ -1471,6 +1492,8 @@ $Script:TaskId        = ""
 $Script:TaskName      = ""
 $Script:BaseDuration  = 0
 $Script:TimerToday    = 0
+$Script:TimerDate     = ""          # the day Everhour saves the running timer to
+$Script:TimerDataAt   = [DateTime]::MinValue
 $Script:LastPollAt    = Get-Date
 $Script:LastPollReq   = [DateTime]::MinValue
 $Script:LastRunAt     = Get-Date
@@ -1559,8 +1582,12 @@ function Get-LiveElapsed {
 # both leave the running session out (today=0, no entries, while a 23-min
 # session ran), so the two are added - not max()ed, which made a task you
 # came back to restart from 0:00 while Everhour kept the full day.
+# Everhour saves a run to the day it was started on, all of it. Past midnight
+# it is still yesterday's: it isn't part of today's totals.
+function Test-RunIsToday { return (-not $Script:TimerDate -or $Script:TimerDate -eq (Get-Date).ToString("yyyy-MM-dd")) }
+function Test-RunIsThisWeek { return (-not $Script:TimerDate -or [string]::CompareOrdinal($Script:TimerDate, (Get-WeekStart).ToString("yyyy-MM-dd")) -ge 0) }
 function Get-TaskEarlier {
-    if (-not $Script:IsRunning) { return 0 }
+    if (-not $Script:IsRunning -or -not (Test-RunIsToday)) { return 0 }
     return [Math]::Max([double]$Script:TimerToday, (Get-RecordedForTask $Script:TaskId))
 }
 function Get-LiveTaskToday {
@@ -1573,17 +1600,20 @@ function Get-RecordedForTask([string]$id) {
 }
 function Get-TodayTotal {
     $rec = [double]$Script:TodayRecordsTotal
-    if (-not $Script:IsRunning) { return $rec }
+    if (-not $Script:IsRunning -or -not (Test-RunIsToday)) { return $rec }
     $recTask = Get-RecordedForTask $Script:TaskId
     return ($rec - $recTask) + [Math]::Max($recTask, (Get-LiveTaskToday))
+}
+# What the run going on adds to this week's saved entries.
+function Get-RunForWeek {
+    if (Test-RunIsToday) { return [Math]::Max(0, (Get-LiveTaskToday) - (Get-RecordedForTask $Script:TaskId)) }
+    if (Test-RunIsThisWeek) { return (Get-LiveElapsed) }
+    return 0
 }
 function Get-WeekTotal {
     if (-not $Script:WeekLoaded) { return -1 }
     $w = [double]$Script:WeekRecordsTotal
-    if ($Script:IsRunning) {
-        $recTask = Get-RecordedForTask $Script:TaskId
-        $w = $w - $recTask + [Math]::Max($recTask, (Get-LiveTaskToday))
-    }
+    if ($Script:IsRunning) { $w += (Get-RunForWeek) }
     return $w
 }
 function Get-BreakdownRows {
@@ -1592,7 +1622,7 @@ function Get-BreakdownRows {
         $v = $Script:TodayByTask[$k]
         $rows[$k] = [pscustomobject]@{ Id = $k; Name = $v.Name; Sec = [double]$v.Sec; Running = $false }
     }
-    if ($Script:IsRunning) {
+    if ($Script:IsRunning -and (Test-RunIsToday)) {
         $live = Get-LiveTaskToday
         if ($rows.ContainsKey($Script:TaskId)) {
             $rows[$Script:TaskId].Sec = [Math]::Max($rows[$Script:TaskId].Sec, $live)
@@ -1613,9 +1643,9 @@ function Get-WeekRows {
         $rows[$k] = [pscustomobject]@{ Id = $k; Name = $v.Name; Sec = [double]$v.Sec; Running = $false }
     }
     if ($Script:IsRunning) {
-        $extra = [Math]::Max(0, (Get-LiveTaskToday) - (Get-RecordedForTask $Script:TaskId))
+        $extra = Get-RunForWeek
         if ($rows.ContainsKey($Script:TaskId)) { $rows[$Script:TaskId].Sec += $extra; $rows[$Script:TaskId].Running = $true }
-        else { $rows[$Script:TaskId] = [pscustomobject]@{ Id = $Script:TaskId; Name = $Script:TaskName; Sec = (Get-LiveTaskToday); Running = $true } }
+        else { $rows[$Script:TaskId] = [pscustomobject]@{ Id = $Script:TaskId; Name = $Script:TaskName; Sec = $extra; Running = $true } }
     }
     return @($rows.Values | Where-Object { $_.Sec -gt 0 } | Sort-Object -Property Sec -Descending)
 }
@@ -1635,15 +1665,29 @@ function Get-WeekStart {
     return $d.AddDays(-$off)
 }
 
-# ---- breaks: any task whose name contains one of the break words ----
+# ---- breaks: the task with exactly the break task's name. Capitals, spaces
+#      and dashes don't matter ("Break Time", "break-time"), any other word does:
+#      "Cost breakdown" and "Break Time report" are work. ----
+function Get-PlainName([string]$s) { return ([regex]::Replace($s, '[\s\-_\u2010-\u2015]+', '')).ToLowerInvariant() }
 function Test-IsBreak([string]$name) {
     if ([string]::IsNullOrWhiteSpace($name)) { return $false }
+    $n = Get-PlainName $name
     foreach ($w in (([string]$Script:Cfg.BreakKeywords) -split ",")) {
-        $w = $w.Trim()
-        if ($w -and $name.IndexOf($w, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+        $w = Get-PlainName $w
+        if ($w -and $n -eq $w) { return $true }
     }
     return $false
 }
+# Forgets a task that was taken for the break task by its old name rule, or
+# after the name was changed. The right one is looked up again.
+function Repair-BreakTask {
+    if (($Script:Cfg.BreakTaskId -or $Script:Cfg.BreakTaskName) -and -not (Test-IsBreak ([string]$Script:Cfg.BreakTaskName))) {
+        $Script:Cfg.BreakTaskId = ""; $Script:Cfg.BreakTaskName = ""
+    }
+    if (Test-IsBreak ([string]$Script:Cfg.LastTaskName)) { $Script:Cfg.LastTaskId = ""; $Script:Cfg.LastTaskName = "" }
+    $Script:BreakFindAt = [DateTime]::MinValue
+}
+Repair-BreakTask
 function Get-BreakTotal {
     $sum = 0.0
     foreach ($r in (Get-BreakdownRows)) { if (Test-IsBreak $r.Name) { $sum += $r.Sec } }
@@ -1654,6 +1698,7 @@ function Get-BreakTotal {
 # the total doesn't dip until the next refresh.
 function Fold-RunningIntoRecords {
     if (-not $Script:RecordsLoaded -or -not $Script:TaskId) { return }
+    if (-not (Test-RunIsToday)) { $Script:WeekAt = [DateTime]::MinValue; return }     # yesterday's: read it back instead
     $live = Get-LiveTaskToday
     if (-not $Script:TodayByTask.ContainsKey($Script:TaskId)) {
         $Script:TodayByTask[$Script:TaskId] = @{ Name = $Script:TaskName; Sec = 0 }
@@ -1673,16 +1718,26 @@ function Fold-RunningIntoRecords {
 #  POLLING
 # ===========================================================================
 function Apply-TimerData($d, $at) {
+    # an answer from before the newest one says nothing any more
+    if ($at -is [DateTime]) {
+        $late = ($Script:TimerDataAt - $at).TotalSeconds
+        if ($late -gt 0 -and $late -lt 60) { return }
+        $Script:TimerDataAt = $at
+    }
     $wasRunning = $Script:IsRunning
     $wasTask = $Script:TaskId
-    if ($d -and $d.status -eq "active" -and $d.task) {
+    if ($d -and $d.status -eq "active") {
+        # time on a comment, a project or a website has no task, but it runs
+        $id = if ($d.task -and $d.task.id) { [string]$d.task.id } else { "none" }
+        if ($wasRunning -and $id -ne $wasTask) { Fold-RunningIntoRecords }     # Everhour has just saved the one before
         $prevLive = if ($wasRunning) { Get-LiveElapsed } else { -1 }
         $Script:IsRunning    = $true
-        $Script:TaskId       = [string]$d.task.id
-        $Script:TaskName     = [string]$d.task.name
+        $Script:TaskId       = $id
+        $Script:TaskName     = if ($d.task -and $d.task.id) { [string]$d.task.name } elseif (([string]$d.comment).Trim()) { [string]$d.comment } else { "Time without a task" }
         $Script:BaseDuration = 0; try { $Script:BaseDuration = [int]$d.duration } catch { }
         $Script:TimerToday   = 0; try { $Script:TimerToday = [int]$d.today } catch { }
         $Script:TimerComment = [string]$d.comment
+        $Script:TimerDate    = [string]$d.userDate
         # Real time: Everhour counted whole seconds at the moment it answered
         # (mid round trip), so anchor there plus half a second - not when the
         # answer reached us, which made the clock run a second or two behind.
@@ -1693,13 +1748,16 @@ function Apply-TimerData($d, $at) {
             if ($back -gt 0 -and $back -lt 2) { $Script:LastPollAt = $Script:LastPollAt.AddSeconds(-$back) }
         }
         $Script:LastRunAt    = Get-Date
-        if ($Script:Cfg.LastTaskId -ne $Script:TaskId -or $Script:Cfg.LastTaskName -ne $Script:TaskName) {
+        # the task to resume is the last work: after a break the button must not
+        # put the next morning on the break task
+        if ($Script:TaskId -ne "none" -and -not (Test-IsBreak $Script:TaskName) -and
+            ($Script:Cfg.LastTaskId -ne $Script:TaskId -or $Script:Cfg.LastTaskName -ne $Script:TaskName)) {
             $Script:Cfg.LastTaskId = $Script:TaskId
             $Script:Cfg.LastTaskName = $Script:TaskName
             Save-Config
         }
         # remember the break task, so focus sessions can switch to it for you
-        if ((Test-IsBreak $Script:TaskName) -and $Script:Cfg.BreakTaskId -ne $Script:TaskId) {
+        if ($Script:TaskId -ne "none" -and (Test-IsBreak $Script:TaskName) -and $Script:Cfg.BreakTaskId -ne $Script:TaskId) {
             $Script:Cfg.BreakTaskId = $Script:TaskId
             $Script:Cfg.BreakTaskName = $Script:TaskName
             Save-Config
@@ -1715,6 +1773,7 @@ function Apply-TimerData($d, $at) {
         $Script:IsRunning = $false
         $Script:TaskId = ""
         $Script:TaskName = ""
+        $Script:TimerDate = ""
     }
     if ($wasRunning -ne $Script:IsRunning -or $wasTask -ne $Script:TaskId) {
         $Script:RecordsAt = [DateTime]::MinValue    # refetch today's entries soon
@@ -1778,6 +1837,9 @@ function Request-Records([switch]$WithWeek) {
         $mon = (Get-WeekStart).ToString("yyyy-MM-dd")
         $reqs += @{ Name = "week"; Path = "/users/$($Script:UserId)/time?from=$mon&to=$today&limit=500" }
     }
+    # and the timer right after them: if it was stopped somewhere else (phone,
+    # website) its time is in the entries by now and must not be counted twice
+    $reqs += @{ Name = "after"; Path = "/timers/current" }
     Invoke-Api -Requests $reqs -OnDone { param($m) On-Records $m }
 }
 
@@ -1799,8 +1861,20 @@ function On-Records($m) {
     $Script:RecBusy = $false
     $Script:RecordsAt = Get-Date      # also on failure, so offline doesn't hammer the API
     $t = $m["today"]
+    $a = $m["after"]
+    if ($t -and $t.Ok -and $a -and $a.Ok -and $Script:FirstPollDone) { Apply-TimerData $a.Data $a.At }
     if ($t -and $t.Ok) {
         $s = Sum-Records $t.Data
+        # the week is read less often: what changed today moves it along
+        if (-not $m["week"] -and $Script:WeekLoaded -and $Script:RecordsLoaded -and $Script:RecordsDate -eq $Script:RecReqDate) {
+            foreach ($id in @(@($s.By.Keys) + @($Script:TodayByTask.Keys) | Select-Object -Unique)) {
+                $new = if ($s.By.ContainsKey($id)) { $s.By[$id].Sec } else { 0 }
+                $d = $new - (Get-RecordedForTask $id)
+                if (-not $Script:WeekByTask.ContainsKey($id)) { $Script:WeekByTask[$id] = @{ Name = $s.By[$id].Name; Sec = 0 } }
+                $Script:WeekByTask[$id].Sec += $d
+                $Script:WeekRecordsTotal += $d
+            }
+        }
         $Script:TodayByTask = $s.By
         $Script:TodayRecordsTotal = $s.Sum
         $Script:RecordsDate = $Script:RecReqDate
@@ -1823,26 +1897,37 @@ function On-Records($m) {
 # ===========================================================================
 #  TIMER ACTIONS
 # ===========================================================================
-function Start-Timer([string]$TaskId, [string]$TaskName, [string]$Comment, [string]$DoneText = "Started") {
-    if ($Script:ActionBusy -or -not $TaskId) { return }
+# -Only: the switch happens only if that task is still the running one - for
+# switches the widget makes by itself, so it never undoes one of yours.
+function Start-Timer([string]$TaskId, [string]$TaskName, [string]$Comment, [string]$DoneText = "Started", [string]$Only = "") {
+    if (-not $TaskId -or $TaskId -eq "none") { return }
+    if ($Script:ActionBusy) { Set-Toast "Busy - try again" 4 -IsError; return }
     if ($Script:LockResume) { $Script:LockResume = $null; Save-LockBreak $null }    # you chose a task yourself
     $Script:ActionBusy = $true
     $body = @{ task = $TaskId; userDate = (Get-Date).ToString("yyyy-MM-dd") }
     if (-not [string]::IsNullOrWhiteSpace($Comment)) { $body.comment = $Comment.Trim() }
     $Script:StartDoneText = $DoneText
     Set-Toast "Starting..." 20
-    Invoke-Api -Requests @(@{ Name = "start"; Path = "/timers"; Method = "Post"; Body = $body }) -OnDone {
+    # Looks first: a task that is running already (an answer that got lost, a
+    # start on the phone) isn't started a second time.
+    Invoke-Api -Requests @(@{ Name = "now"; Path = "/timers/current" },
+                           @{ Name = "start"; Path = "/timers"; Method = "Post"; Body = $body; Need = $true; Unless = $TaskId; Only = $Only }) -OnDone {
         param($m)
         $Script:ActionBusy = $false
         $r = $m["start"]
-        if ($r -and $r.Ok) {
+        $code = if ($r -and $r.Code -eq -1 -and $m["now"]) { $m["now"].Code } elseif ($r) { $r.Code } else { 0 }
+        if ($r -and $r.Code -eq -2) {
+            # changed in the meantime by you, somewhere else: that stays
+            $Script:ResumeTry = $null; Save-LockBreak $null
+            Set-Toast "" 0
+        } elseif ($r -and $r.Ok) {
             if ($r.Data -and $r.Data.status -eq "active") { Apply-TimerData $r.Data $r.At }
             $Script:LastError = ""
             $Script:ClockAt = [DateTime]::MinValue    # Everhour may clock you in with the timer
             Play-Sound "start"
             Set-Toast $Script:StartDoneText 2
             Complete-Resume $true
-        } elseif ($r -and ($r.Code -eq 401 -or $r.Code -eq 403)) {
+        } elseif ($code -eq 401 -or $code -eq 403) {
             Set-Toast "Key rejected" 5 -IsError
             Complete-Resume $false
         } else {
@@ -1862,7 +1947,7 @@ function Stop-Timer {
         $Script:ActionBusy = $false
         $r = $m["stop"]
         if ($r -and $r.Ok) {
-            Apply-TimerData $null
+            Apply-TimerData $null $r.At
             if ($Script:FocusPhase -eq "focus") { $Script:FocusPhase = "" }    # stopping ends the focus session
             Play-Sound "stop"
             Set-Toast "Timer stopped" 2
@@ -1994,17 +2079,20 @@ function Clock-Out {
     Set-Toast "Clocking out..." 20
     $reqs = @()
     if ($Script:IsRunning) { $reqs += @{ Name = "stop"; Path = "/timers/current"; Method = "Delete" } }
-    $reqs += @{ Name = "cout"; Path = "/users/$($Script:UserId)/timecards/clock-out"; Method = "Post" }
+    # not clocked out while the timer still runs: its time would go on counting
+    $reqs += @{ Name = "cout"; Path = "/users/$($Script:UserId)/timecards/clock-out"; Method = "Post"; Need = $true }
     Invoke-Api -Requests $reqs -OnDone {
         param($m)
         $Script:ClockBusy = $false
-        if ($m["stop"] -and $m["stop"].Ok) { Apply-TimerData $null; $Script:FocusPhase = "" }
+        if ($m["stop"] -and $m["stop"].Ok) { Apply-TimerData $null $m["stop"].At; $Script:FocusPhase = "" }
         $r = $m["cout"]
         if ($r -and $r.Ok) {
             if ($r.Data -and ($r.Data.clockIn -or $r.Data.history)) { Apply-Timecard $r.Data }
             if ($Script:ClockState -ne "out") { $Script:ClockState = "out"; $Script:ClockOutAt = Get-Date }
             Play-Sound "stop"
             Set-Toast "Clocked out" 3
+        } elseif ($m["stop"] -and -not $m["stop"].Ok) {
+            Set-Toast "Timer didn't stop - try again" 6 -IsError
         } else {
             Set-Toast (Get-ClockError $r "out") 5 -IsError
         }
@@ -2049,18 +2137,24 @@ function Test-OnTheClock {
     return (Test-WorkTime (Get-Date))
 }
 
-# No break task learned yet: look one up by the break words, quietly.
+# No break task learned yet: look it up by its name, quietly.
 function Find-BreakTask {
     if ($Script:Cfg.BreakTaskId -or -not $Script:UserId) { return }
     if (((Get-Date) - $Script:BreakFindAt).TotalMinutes -lt 30) { return }
     $Script:BreakFindAt = Get-Date
     $kw = @(([string]$Script:Cfg.BreakKeywords) -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 1
     if (-not $kw) { return }
-    Invoke-Api -Requests @(@{ Name = "bfind"; Path = "/tasks/search?query=$([System.Uri]::EscapeDataString($kw))&limit=20" }) -OnDone {
+    Invoke-Api -Requests @(@{ Name = "bfind"; Path = "/tasks/search?query=$([System.Uri]::EscapeDataString($kw))&limit=100" }) -OnDone {
         param($m)
         $r = $m["bfind"]
+        if (-not $r -or -not $r.Ok) { $Script:BreakFindAt = (Get-Date).AddMinutes(-29) }     # no answer: again in a minute
         if (-not $r -or -not $r.Ok -or $Script:Cfg.BreakTaskId) { return }
-        $hit = @($r.Data) | Where-Object { $_ -and $_.id -and (Test-IsBreak ([string]$_.name)) } | Select-Object -First 1
+        # exactly that name. More than one: an open task before a finished one,
+        # then the one you have the most time on
+        $me = [string]$Script:UserId
+        $hit = @($r.Data) | Where-Object { $_ -and $_.id -and (Test-IsBreak ([string]$_.name)) } |
+               Sort-Object @{ Expression = { $_.status -in @("completed", "closed") } }, @{ Expression = { try { [int]$_.time.users.$me } catch { 0 } }; Descending = $true } |
+               Select-Object -First 1
         if ($hit) {
             $Script:Cfg.BreakTaskId = [string]$hit.id
             $Script:Cfg.BreakTaskName = [string]$hit.name
@@ -2101,7 +2195,7 @@ function Test-MicInUse {
 # Does locking the screen now mean a break?
 function Test-LockBreaks {
     if (-not $Script:Cfg.BreakOnLock -or -not $Script:IsRunning -or $Script:LastError -eq "AUTH") { return $false }
-    if (Test-IsBreak $Script:TaskName) { return $false }
+    if ($Script:TaskId -eq "none" -or (Test-IsBreak $Script:TaskName)) { return $false }
     if (-not (Test-OnTheClock)) { return $false }
     if ((Test-KeepsWorking $Script:TaskName) -or (Test-KeepsWorking ([string]$Script:TimerComment))) {
         Write-Log "Screen locked: timer left running (meeting / offline work)"; return $false
@@ -2130,7 +2224,7 @@ function Check-LockStart {
     } elseif (Test-LockBreaks) {
         $Script:LockBreak = @{ Id = $Script:TaskId; Name = $Script:TaskName; Comment = [string]$Script:TimerComment
                                BreakId = ""; BreakName = ""; Started = $false; TriedAt = [DateTime]::MinValue
-                               LockedAt = $Script:LockedAt; StartedAt = $null; UnlockedAt = $null; Tries = 0; Restart = $false }
+                               LockedAt = $Script:LockedAt; StartedAt = $null; UnlockedAt = $null; Tries = 0; Asks = 0; Restart = $false }
     }
     Try-LockBreak
 }
@@ -2138,23 +2232,39 @@ function Check-LockStart {
 # Start the break; retried while still locked (sleep can cut the network).
 function Try-LockBreak {
     $lb = $Script:LockBreak
-    if (-not $lb -or $lb.Started -or $Script:ActionBusy) { return }
-    if (((Get-Date) - $lb.TriedAt).TotalSeconds -lt 10) { return }
-    $lb.TriedAt = Get-Date
+    if (-not $lb -or $lb.Started -or $Script:ActionBusy -or (Get-Date) -lt $Script:BackoffUntil) { return }
+    if (((Get-Date) - $lb.TriedAt).TotalSeconds -lt $(if ($lb.Asks -gt 12) { 60 } else { 10 })) { return }
+    $lb.TriedAt = Get-Date; $lb.Asks++
     if (-not $Script:Cfg.BreakTaskId) { Find-BreakTask; return }    # tries again next round
     $lb.BreakId = [string]$Script:Cfg.BreakTaskId; $lb.BreakName = [string]$Script:Cfg.BreakTaskName
     $Script:ActionBusy = $true
     $Script:LockAsk = $lb
     $body = @{ task = $lb.BreakId; userDate = (Get-Date).ToString("yyyy-MM-dd"); comment = "Screen inactive" }
-    Invoke-Api -Requests @(@{ Name = "lockbreak"; Path = "/timers"; Method = "Post"; Body = $body }) -OnDone {
+    # Looks first. The break takes over from the task that was running at the
+    # lock and from no other (it may have been switched on the phone); and if an
+    # earlier try got through after all, it isn't started twice.
+    Invoke-Api -Requests @(@{ Name = "now"; Path = "/timers/current" },
+                           @{ Name = "lockbreak"; Path = "/timers"; Method = "Post"; Body = $body; Need = $true; Unless = $lb.BreakId; Only = $lb.Id }) -OnDone {
         param($m)
         $Script:ActionBusy = $false
         $r = $m["lockbreak"]
         $lb = $Script:LockAsk; $Script:LockAsk = $null
-        if ($r -and $r.Ok -and $lb) {
+        $theirs = $r -and ($r.Code -eq -2 -or ($r.Skipped -and [string]$r.Data.comment -ne "Screen inactive"))
+        if ($theirs) {
+            if ($Script:LockBreak -eq $lb) { $Script:LockBreak = $null }
+            if ($Script:LockResume -eq $lb) { $Script:LockResume = $null }
+            Write-Log "Screen locked: the timer was changed somewhere else, left as it is"
+        } elseif ($r -and $r.Code -in @(400, 403, 404) -and $lb -and -not $lb.Asked) {
+            # a break task that is gone or closed: look for it once more
+            $lb.Asked = $true
+            $Script:Cfg.BreakTaskId = ""; $Script:Cfg.BreakTaskName = ""; $Script:BreakFindAt = [DateTime]::MinValue
+            Save-Config
+            Write-Log "Break task not accepted ($($r.Code)): looking it up again"
+        } elseif ($r -and $r.Ok -and $lb) {
             # maybe unlocked meanwhile: then $lb is LockResume by now, and the next poll switches back
             $lb.Started = $true
             $lb.StartedAt = Get-Date
+            if ($r.Skipped) { try { $lb.StartedAt = $r.At.AddSeconds(-[int]$r.Data.duration) } catch { } }
             if ($r.Data -and $r.Data.status -eq "active") { Apply-TimerData $r.Data $r.At }
             Save-LockBreak $lb
             Write-Log "Screen locked: break started"
@@ -2219,7 +2329,7 @@ function Check-LockResume {
         return
     }
     $Script:ResumeTry = $lr
-    Start-Timer $lr.Id $lr.Name $lr.Comment "Welcome back"
+    Start-Timer $lr.Id $lr.Name $lr.Comment "Welcome back" $lr.BreakId
 }
 # The switch back to the task went through, or didn't: then again after the next poll.
 function Complete-Resume([bool]$Ok) {
@@ -2239,7 +2349,7 @@ function Show-BreakGap($lr) {
     $late = [int][Math]::Floor(($from - $lr.LockedAt).TotalMinutes)
     $over = if ($lr.StartedAt -and -not $lr.Restart) { [int][Math]::Floor(((Get-Date) - $lr.UnlockedAt).TotalMinutes) } else { 0 }
     if ($late -ge 2) {
-        $why = if ($lr.BreakId) { "Everhour couldn't be reached while the screen was locked" } else { "The widget doesn't know your break task yet (start it once)" }
+        $why = if ($lr.BreakId) { "Everhour couldn't be reached while the screen was locked" } else { "There's no task named '$(([string]$Script:Cfg.BreakKeywords -split ',')[0].Trim())' for you in Everhour" }
         Write-Log "Lock break: $late min not counted as break"
         Show-Balloon "Your break is missing $late min" "$why, so that time stayed on $($lr.Name)." ""
     } elseif ($over -ge 2) {
@@ -2374,9 +2484,9 @@ function Check-Focus {
         $Script:FocusPhase = "rest"
         $Script:FocusLen = $rest * 60
         $Script:FocusEnd = (Get-Date).AddMinutes($rest)
-        $Script:FocusWork = @{ Id = $Script:TaskId; Name = $Script:TaskName }
-        if ($auto -and $Script:Cfg.BreakTaskId -and $Script:IsRunning -and -not (Test-IsBreak $Script:TaskName)) {
-            Start-Timer $Script:Cfg.BreakTaskId $Script:Cfg.BreakTaskName "" "Break started"
+        $Script:FocusWork = @{ Id = $Script:TaskId; Name = $Script:TaskName; Comment = [string]$Script:TimerComment }
+        if ($auto -and $Script:Cfg.BreakTaskId -and $Script:IsRunning -and $Script:TaskId -ne "none" -and -not (Test-IsBreak $Script:TaskName)) {
+            Start-Timer $Script:Cfg.BreakTaskId $Script:Cfg.BreakTaskName "" "Break started" $Script:TaskId
             Show-Balloon "Focus session done" "Break started for $rest min. I'll tell you when it's over." ""
         } else {
             Show-Balloon "Focus session done" "Time for a $rest-minute break." ""
@@ -2386,7 +2496,7 @@ function Check-Focus {
         Play-Sound "chime"
         $w = $Script:FocusWork
         if ($auto -and $w -and $w.Id -and $Script:IsRunning -and (Test-IsBreak $Script:TaskName)) {
-            Start-Timer $w.Id $w.Name "" "Back to work"
+            Start-Timer $w.Id $w.Name $w.Comment "Back to work" $Script:TaskId
             Show-Balloon "Break over" "Back to $($w.Name)." ""
         } else {
             Show-Balloon "Break over" "Ready for the next focus session?" "focus"
@@ -2399,10 +2509,12 @@ function Check-Focus {
 # ===========================================================================
 function Show-NoteDialog {
     if (-not $Script:IsRunning) { return }
+    $forId = $Script:TaskId      # the screen can lock, and the task change, while this is open
     $d = New-Dialog "Comment on this entry" 440 236
     $f = $d.Form
     $f.Controls.Add((New-Label "What are you working on in '$($Script:TaskName)'?" 22 56 396 40 $FontUI $UI.Muted))
     $tb = New-TextBox 22 100 396 ([string]$Script:TimerComment) "Add a comment"
+    $tb.MaxLength = 1000
     $f.Controls.Add($tb)
     $f.Controls.Add((New-Label "Posted to Everhour on today's entry. The timer keeps running." 22 136 396 20 $FontSmall $UI.Muted))
     $Script:NoteBox = $tb; $Script:NoteOk = $false
@@ -2415,43 +2527,104 @@ function Show-NoteDialog {
     [void]$f.ShowDialog()
     $note = $Script:NoteBox.Text.Trim()
     $f.Dispose()
-    if ($Script:NoteOk -and $Script:IsRunning) {
-        # Everhour keeps the note with the timer it was started with, so restart
-        # the same task with the new note; the time carries on in the same entry.
-        Start-Timer $Script:TaskId $Script:TaskName $note "Comment posted"
+    if ($Script:NoteOk) { Set-TimerComment $forId $note }
+}
+
+# Changes the comment of the running timer. It keeps running and keeps its
+# time; starting the task again would save the time so far as whole minutes.
+function Set-TimerComment([string]$forId, [string]$note) {
+    if ($Script:ActionBusy) { Set-Toast "Busy - try again" 4 -IsError; return }
+    $Script:ActionBusy = $true
+    Set-Toast "Posting..." 20
+    Invoke-Api -Requests @(@{ Name = "now"; Path = "/timers/current" },
+                           @{ Name = "note"; Path = "/timers/current"; Method = "Put"; Body = @{ comment = $note }; Need = $true; Only = $forId }) -OnDone {
+        param($m)
+        $Script:ActionBusy = $false
+        $r = $m["note"]
+        if ($r -and $r.Ok) {
+            if ($r.Data -and $r.Data.status -eq "active") { Apply-TimerData $r.Data $r.At }
+            Set-Toast "Comment posted" 2
+        } elseif ($r -and $r.Code -eq -2) { Set-Toast "Task changed - not posted" 6 -IsError }
+        else { Set-Toast "Comment not posted" 5 -IsError }
+        Request-Poll -Force
     }
 }
 
+$Script:AddBusy = $false
+$Script:AddTry  = $null
 function Add-PickedTime {
     $pk = $Script:PK
     if ($pk.Lb.SelectedIndex -lt 0 -or $pk.Lb.SelectedIndex -ge $pk.Items.Count) { $pk.Hint.Text = "Pick a task first."; return }
     $sel = $pk.Items[$pk.Lb.SelectedIndex]
-    $min = [double]$pk.Minutes
-    if ($min -le 0) { $pk.Hint.Text = "Choose how long."; return }
+    $min = [Math]::Round([double]$pk.Minutes)      # Everhour saves whole minutes
+    if ($min -lt 1) { $pk.Hint.Text = "Choose how long."; return }
+    if ($min -gt 1440) { $pk.Hint.Text = "A day has 24 hours: that's 1440 minutes at most."; return }
     if (-not $Script:UserId) { $pk.Hint.Text = "Still connecting to Everhour - try again in a moment."; Request-Poll -Force; return }
     if ($pk.Busy) { return }
-    $pk.Busy = $true
-    $pk.Hint.Text = "Adding..."
-    $body = @{ time = [int]($min * 60); date = $pk.Date.ToString("yyyy-MM-dd"); user = $Script:UserId }
-    if ($pk.Note.Text.Trim()) { $body.comment = $pk.Note.Text.Trim() }
-    $Script:AddInfo = "Added $(Format-Short ($min * 60)) to $($sel.Name)"
-    Invoke-Api -Requests @(@{ Name = "add"; Path = "/tasks/$($sel.Id)/time"; Method = "Post"; Body = $body }) -OnDone {
-        param($m)
-        $pk = $Script:PK
-        $r = $m["add"]
-        $Script:RecordsAt = [DateTime]::MinValue; $Script:WeekAt = [DateTime]::MinValue
-        if ($r -and $r.Ok) {
-            Play-Sound "soft"
-            Set-Toast "Time added" 3
-            if ($pk -and -not $pk.Form.IsDisposed) { $pk.Form.Close() }
-            Show-Balloon "Time added" $Script:AddInfo ""
-        } elseif ($pk -and -not $pk.Form.IsDisposed) {
-            $pk.Busy = $false
-            $pk.Hint.ForeColor = $UI.Danger
-            $pk.Hint.Text = if ($r -and $r.Code -gt 0) { "Everhour said no ($($r.Code)). Check the date isn't locked." }
-                            else { "No answer. It may be saved: check today's list before you add it again." }
-        }
+    if ($Script:AddBusy) { $pk.Hint.Text = "Still checking the last one - a moment."; return }
+    $pk.Busy = $true; $Script:AddBusy = $true
+    $pk.Hint.ForeColor = $UI.Muted
+    $day = $pk.Date.ToString("yyyy-MM-dd")
+    $list = "/users/$($Script:UserId)/time?from=$day&to=$day&limit=500"
+    if ($pk.Unsure) {
+        # the last try got no answer: find out what became of it, add nothing
+        $pk.Hint.Text = "Checking the last try..."
+        $Script:AddTry = $pk.Unsure
+        Invoke-Api -Requests @(@{ Name = "check"; Path = $Script:AddTry.List }) -OnDone { param($m) Complete-Add $null $m["check"] }
+        return
     }
+    $pk.Hint.Text = "Adding..."
+    $body = @{ task = $sel.Id; time = [int]($min * 60); date = $day }
+    if ($pk.Note.Text.Trim()) { $body.comment = $pk.Note.Text.Trim() }
+    $Script:AddTry = @{ Id = $sel.Id; Sec = [int]($min * 60); List = $list; Before = 0; PK = $pk; Info = "Added $(Format-Short ($min * 60)) to $($sel.Name)" }
+    # Everhour adds up: the same time sent twice counts twice. So it reads the
+    # day first, and if the answer gets lost it reads the day again and compares.
+    Invoke-Api -Requests @(@{ Name = "before"; Path = $list }, @{ Name = "add"; Path = "/time"; Method = "Post"; Body = $body; Need = $true }) -OnDone {
+        param($m)
+        $r = $m["add"]
+        if ($r -and -not $r.Ok -and ($r.Code -eq 0 -or $r.Code -ge 500)) {
+            $t = $Script:AddTry
+            $t.Before = Get-TaskSum $m["before"].Data $t.Id
+            if (-not $t.PK.Form.IsDisposed) { $t.PK.Unsure = $t; $t.PK.Hint.Text = "No answer - checking whether it was saved..." }
+            Invoke-Api -Requests @(@{ Name = "check"; Path = $t.List; Pause = 4 }) -OnDone { param($m) Complete-Add $null $m["check"] }
+            return
+        }
+        Complete-Add $r $null
+    }
+}
+function Get-TaskSum($data, [string]$id) {
+    $s = 0
+    foreach ($r in @($data)) { if ($r -and $r.task -and [string]$r.task.id -eq $id) { try { $s += [int]$r.time } catch { } } }
+    return $s
+}
+# $r: Everhour's answer to the add. $check: the day read again after no answer.
+function Complete-Add($r, $check) {
+    $Script:AddBusy = $false
+    $t = $Script:AddTry
+    $pk = $t.PK                              # the window it was added from, not one opened since
+    $open = -not $pk.Form.IsDisposed
+    $Script:RecordsAt = [DateTime]::MinValue; $Script:WeekAt = [DateTime]::MinValue
+    # half a minute to spare: Everhour rounds
+    $saved = ($r -and $r.Ok) -or ($check -and $check.Ok -and (Get-TaskSum $check.Data $t.Id) - $t.Before -ge $t.Sec - 30)
+    if ($saved) {
+        if ($open) { $pk.Unsure = $null; $pk.Form.Close() }
+        Play-Sound "soft"
+        Set-Toast "Time added" 3
+        Show-Balloon "Time added" $t.Info ""
+        return
+    }
+    if ($check -and -not $check.Ok) { Write-Log "Add time: no answer, and the check failed too ($($check.Code))" }
+    if (-not $open) {
+        if ($check -and -not $check.Ok) { Show-Balloon "Was the time added?" "Everhour couldn't be reached. Look at that day in Everhour before you add it again." "" }
+        else { Show-Balloon "Time not added" "Everhour didn't take it. Nothing was saved, you can add it again." "" }
+        return
+    }
+    $pk.Busy = $false
+    $pk.Hint.ForeColor = $UI.Danger
+    if ($check -and $check.Ok) { $pk.Unsure = $null; $pk.Hint.Text = "Nothing was saved. Press Add time to try again." }
+    elseif ($check) { $pk.Hint.Text = "Still no connection. Press Add time to check; it won't be added twice." }
+    elseif ($r -and $r.Code -gt 0) { $pk.Hint.Text = "Everhour said no ($($r.Code)). Check the date isn't locked." }
+    else { $pk.Hint.Text = "Couldn't reach Everhour. Nothing was added." }
 }
 
 # ===========================================================================
@@ -3137,7 +3310,8 @@ function Get-Mode {
     if ($Script:IsRunning) {
         if (Test-IsBreak $Script:TaskName) {
             $limit = [double]$Script:Cfg.BreakLimitMinutes * 60
-            if ($limit -gt 0 -and (Get-BreakTotal) -gt $limit) { return "overbreak" }
+            # a break left running since yesterday is over the limit by itself
+            if ($limit -gt 0 -and [Math]::Max((Get-BreakTotal), (Get-LiveElapsed)) -gt $limit) { return "overbreak" }
             return "break"
         }
         return "work"
@@ -3650,7 +3824,7 @@ function Build-Frame($Pal, [string]$Mode) {
     $today = Get-TodayTotal
     $hasToday = $Script:RecordsLoaded -or $Script:IsRunning
     $isBreak = ($Mode -eq "break" -or $Mode -eq "overbreak")
-    $breakSec = if ($isBreak) { Get-BreakTotal } else { 0 }
+    $breakSec = if ($isBreak) { [Math]::Max((Get-BreakTotal), (Get-LiveElapsed)) } else { 0 }
     $limit = [double]$cfg.BreakLimitMinutes * 60
     $showBar = ($showToday -and $target -gt 0) -or ($isBreak -and $limit -gt 0)
     $stoppedShow = ($Mode -eq "stopped")
@@ -5127,10 +5301,13 @@ function Update-WorkHoursFromWheels {
 }
 
 function Build-Page-breaks($p) {
-    $y = Add-Hero $p "Breaks" "Tasks whose name contains these words count as a break. Past your daily allowance, the widget turns red."
-    [void](Add-HubCtrl $p (New-Caps "Break tasks contain" 24 $y)); $y += 22
-    $tb = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "break, lunch"
-    $tb.Add_Leave({ $Script:Cfg.BreakKeywords = $this.Text.Trim(); Save-Config; Apply-Theme })
+    $y = Add-Hero $p "Breaks" "Time on this task counts as your break. Past your daily allowance, the widget turns red."
+    [void](Add-HubCtrl $p (New-Caps "Break task (exact name)" 24 $y)); $y += 22
+    $tb = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "Break Time"
+    $tb.Add_Leave({
+        if (-not $this.Text.Trim()) { $this.Text = "Break Time" }
+        $Script:Cfg.BreakKeywords = $this.Text.Trim(); Repair-BreakTask; Save-Config; Apply-Theme
+    })
     $tb.Add_TextChanged({ $Script:Cfg.BreakKeywords = $this.Text.Trim() })
     [void](Add-HubCtrl $p $tb)
     $y += 40
@@ -5583,7 +5760,7 @@ function Build-Page-focus($p) {
     [void](Add-HubCtrl $p (New-Caps "Then a break of" 24 $y)); $y += 22
     $ch = Add-HubCtrl $p (New-Chips @(@{ L = "None"; V = 0 }, @{ L = "5 min"; V = 5 }, @{ L = "10 min"; V = 10 }, @{ L = "15 min"; V = 15 }) 24 $y 352 { [int]$Script:Cfg.FocusBreakMinutes } { param($v) Set-Cfg "FocusBreakMinutes" ([int][Math]::Min(60, $v)) } "min")
     $y = Below $ch
-    $bt = if ($Script:Cfg.BreakTaskName) { "Uses '$($Script:Cfg.BreakTaskName)'" } else { "Start your break task once and it's remembered" }
+    $bt = if ($Script:Cfg.BreakTaskName) { "Uses '$($Script:Cfg.BreakTaskName)'" } else { "Looks for your task '$($Script:Cfg.BreakKeywords)'" }
     [void](Add-HubCtrl $p (New-HubToggle "Switch to my break task and back" "FocusAutoBreak" 24 $y 352 $bt)); $y += 62
     $b = New-FlatButton -Text "Start a focus session now" -X 24 -Y $y -W 352 -H 42 -Primary
     $b.Add_Click({ $Script:Hub.After = { Start-Focus 0 }; $Script:Hub.Form.Close() })
@@ -6122,7 +6299,7 @@ function Show-TaskPicker([switch]$AddTime) {
 
     $y = 100 + $listH + 12
     $Script:PK = @{ Form = $f; Tb = $tb; Lb = $lb; Items = (New-Object System.Collections.ArrayList); Recent = @(); Query = ""
-                    AddTime = [bool]$AddTime; Date = (Get-Date).Date; Minutes = 30; Busy = $false }
+                    AddTime = [bool]$AddTime; Date = (Get-Date).Date; Minutes = 30; Busy = $false; Unsure = $null }
     if ($AddTime) {
         $f.Controls.Add((New-Caps "When" 22 $y)); $y += 22
         $dc = New-Chips @(@{ L = "Today"; V = 0 }, @{ L = "Yesterday"; V = 1 }) 22 $y 200 {
@@ -6374,14 +6551,14 @@ function Draw-ScenePaste($g, [double]$t) {
 # A widget frame drawn with sample data, for the guide.
 $Script:DemoVars = @("IsRunning", "TaskId", "TaskName", "BaseDuration", "TimerToday", "LastPollAt", "RecordsLoaded", "WeekLoaded",
                      "TodayByTask", "TodayRecordsTotal", "WeekRecordsTotal", "FirstPollDone", "LastError", "IsExpanded", "Hover",
-                     "Toast", "Hits", "StoppedSince", "FocusPhase")
+                     "Toast", "Hits", "StoppedSince", "FocusPhase", "TimerDate")
 $Script:DemoPal = $null
 function Build-DemoFrame([string]$mode, [double]$t) {
     $saved = @{}
     foreach ($n in $Script:DemoVars) { $saved[$n] = (Get-Variable -Scope Script -Name $n).Value }
     try {
         $Script:FirstPollDone = $true; $Script:LastError = ""; $Script:IsExpanded = $false; $Script:Hover = ""; $Script:Toast = ""; $Script:FocusPhase = ""
-        $Script:RecordsLoaded = $true; $Script:LastPollAt = Get-Date
+        $Script:RecordsLoaded = $true; $Script:LastPollAt = Get-Date; $Script:TimerDate = ""
         $Script:TodayByTask = @{ "d1" = @{ Name = "Website redesign"; Sec = 7800 }; "d2" = @{ Name = "Break Time"; Sec = 1200 } }
         $Script:TodayRecordsTotal = 9000
         switch ($mode) {
@@ -6515,7 +6692,7 @@ $menu.Add_Opening({
         New-SubItem $miFavs $nm { Start-Fav ([int]$this.Tag) } $i
     }
     if ($favs.Count -eq 0) { New-SubItem $miFavs "Pin tasks with the star in the task picker" $null $null $false }
-    if ($Script:IsRunning) {
+    if ($Script:IsRunning -and $Script:TaskId -ne "none") {
         $pinned = Test-Fav $Script:TaskId
         New-SubItem $miFavs $(if ($pinned) { "Unpin the running task" } else { "Pin the running task" }) { Toggle-Fav $Script:TaskId $Script:TaskName }
     }
@@ -6729,8 +6906,8 @@ function Build-Page-team($p) {
         $Script:Cfg.WorkDays = (@($order | Where-Object { @($v) -contains $_ })) -join ","
     } -Multi)
     $y = Below $ch
-    [void](Add-HubCtrl $p (New-Caps "A task is a break when its name has" 24 $y)); $y += 22
-    $H.TeamBreak = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "break, lunch"; [void](Add-HubCtrl $p $H.TeamBreak); $y += 42
+    [void](Add-HubCtrl $p (New-Caps "Break task (exact name in Everhour)" 24 $y)); $y += 22
+    $H.TeamBreak = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "Break Time"; [void](Add-HubCtrl $p $H.TeamBreak); $y += 42
     [void](Add-HubCtrl $p (New-Caps "Screen lock never breaks tasks with" 24 $y)); $y += 22
     $H.TeamKeep = New-TextBox 24 $y 352 ([string]$Script:Cfg.LockKeepWords) "meeting, call, training"; [void](Add-HubCtrl $p $H.TeamKeep); $y += 42
     [void](Add-HubCtrl $p (New-Caps "Daily break allowance" 24 $y)); $y += 22
@@ -6767,7 +6944,7 @@ function Save-TeamPackage {
     $say = { param($t, $c) $H.TeamNote.ForeColor = $c; $H.TeamNote.Text = $t; $H.TeamNote.Refresh() }
     $ws = $H.TeamStart.Text.Trim(); $we = $H.TeamEnd.Text.Trim()
     if (-not (Parse-HHmm $ws) -or -not (Parse-HHmm $we)) { & $say "Write the work hours like 09:30 and 18:30." $UI.Danger; return }
-    if (-not $H.TeamBreak.Text.Trim()) { & $say "Give at least one word that marks a break task." $UI.Danger; return }
+    if (-not $H.TeamBreak.Text.Trim()) { & $say "Give the break task's name." $UI.Danger; return }
     $Script:TeamDraft.Name = $H.TeamName.Text.Trim()
     $Script:Cfg.WorkStart = $ws; $Script:Cfg.WorkEnd = $we
     $Script:Cfg.BreakKeywords = $H.TeamBreak.Text.Trim(); $Script:Cfg.LockKeepWords = $H.TeamKeep.Text.Trim()

@@ -8,6 +8,8 @@ $Script:TaskId        = ""
 $Script:TaskName      = ""
 $Script:BaseDuration  = 0
 $Script:TimerToday    = 0
+$Script:TimerDate     = ""          # the day Everhour saves the running timer to
+$Script:TimerDataAt   = [DateTime]::MinValue
 $Script:LastPollAt    = Get-Date
 $Script:LastPollReq   = [DateTime]::MinValue
 $Script:LastRunAt     = Get-Date
@@ -96,8 +98,12 @@ function Get-LiveElapsed {
 # both leave the running session out (today=0, no entries, while a 23-min
 # session ran), so the two are added - not max()ed, which made a task you
 # came back to restart from 0:00 while Everhour kept the full day.
+# Everhour saves a run to the day it was started on, all of it. Past midnight
+# it is still yesterday's: it isn't part of today's totals.
+function Test-RunIsToday { return (-not $Script:TimerDate -or $Script:TimerDate -eq (Get-Date).ToString("yyyy-MM-dd")) }
+function Test-RunIsThisWeek { return (-not $Script:TimerDate -or [string]::CompareOrdinal($Script:TimerDate, (Get-WeekStart).ToString("yyyy-MM-dd")) -ge 0) }
 function Get-TaskEarlier {
-    if (-not $Script:IsRunning) { return 0 }
+    if (-not $Script:IsRunning -or -not (Test-RunIsToday)) { return 0 }
     return [Math]::Max([double]$Script:TimerToday, (Get-RecordedForTask $Script:TaskId))
 }
 function Get-LiveTaskToday {
@@ -110,17 +116,20 @@ function Get-RecordedForTask([string]$id) {
 }
 function Get-TodayTotal {
     $rec = [double]$Script:TodayRecordsTotal
-    if (-not $Script:IsRunning) { return $rec }
+    if (-not $Script:IsRunning -or -not (Test-RunIsToday)) { return $rec }
     $recTask = Get-RecordedForTask $Script:TaskId
     return ($rec - $recTask) + [Math]::Max($recTask, (Get-LiveTaskToday))
+}
+# What the run going on adds to this week's saved entries.
+function Get-RunForWeek {
+    if (Test-RunIsToday) { return [Math]::Max(0, (Get-LiveTaskToday) - (Get-RecordedForTask $Script:TaskId)) }
+    if (Test-RunIsThisWeek) { return (Get-LiveElapsed) }
+    return 0
 }
 function Get-WeekTotal {
     if (-not $Script:WeekLoaded) { return -1 }
     $w = [double]$Script:WeekRecordsTotal
-    if ($Script:IsRunning) {
-        $recTask = Get-RecordedForTask $Script:TaskId
-        $w = $w - $recTask + [Math]::Max($recTask, (Get-LiveTaskToday))
-    }
+    if ($Script:IsRunning) { $w += (Get-RunForWeek) }
     return $w
 }
 function Get-BreakdownRows {
@@ -129,7 +138,7 @@ function Get-BreakdownRows {
         $v = $Script:TodayByTask[$k]
         $rows[$k] = [pscustomobject]@{ Id = $k; Name = $v.Name; Sec = [double]$v.Sec; Running = $false }
     }
-    if ($Script:IsRunning) {
+    if ($Script:IsRunning -and (Test-RunIsToday)) {
         $live = Get-LiveTaskToday
         if ($rows.ContainsKey($Script:TaskId)) {
             $rows[$Script:TaskId].Sec = [Math]::Max($rows[$Script:TaskId].Sec, $live)
@@ -150,9 +159,9 @@ function Get-WeekRows {
         $rows[$k] = [pscustomobject]@{ Id = $k; Name = $v.Name; Sec = [double]$v.Sec; Running = $false }
     }
     if ($Script:IsRunning) {
-        $extra = [Math]::Max(0, (Get-LiveTaskToday) - (Get-RecordedForTask $Script:TaskId))
+        $extra = Get-RunForWeek
         if ($rows.ContainsKey($Script:TaskId)) { $rows[$Script:TaskId].Sec += $extra; $rows[$Script:TaskId].Running = $true }
-        else { $rows[$Script:TaskId] = [pscustomobject]@{ Id = $Script:TaskId; Name = $Script:TaskName; Sec = (Get-LiveTaskToday); Running = $true } }
+        else { $rows[$Script:TaskId] = [pscustomobject]@{ Id = $Script:TaskId; Name = $Script:TaskName; Sec = $extra; Running = $true } }
     }
     return @($rows.Values | Where-Object { $_.Sec -gt 0 } | Sort-Object -Property Sec -Descending)
 }
@@ -172,15 +181,29 @@ function Get-WeekStart {
     return $d.AddDays(-$off)
 }
 
-# ---- breaks: any task whose name contains one of the break words ----
+# ---- breaks: the task with exactly the break task's name. Capitals, spaces
+#      and dashes don't matter ("Break Time", "break-time"), any other word does:
+#      "Cost breakdown" and "Break Time report" are work. ----
+function Get-PlainName([string]$s) { return ([regex]::Replace($s, '[\s\-_\u2010-\u2015]+', '')).ToLowerInvariant() }
 function Test-IsBreak([string]$name) {
     if ([string]::IsNullOrWhiteSpace($name)) { return $false }
+    $n = Get-PlainName $name
     foreach ($w in (([string]$Script:Cfg.BreakKeywords) -split ",")) {
-        $w = $w.Trim()
-        if ($w -and $name.IndexOf($w, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+        $w = Get-PlainName $w
+        if ($w -and $n -eq $w) { return $true }
     }
     return $false
 }
+# Forgets a task that was taken for the break task by its old name rule, or
+# after the name was changed. The right one is looked up again.
+function Repair-BreakTask {
+    if (($Script:Cfg.BreakTaskId -or $Script:Cfg.BreakTaskName) -and -not (Test-IsBreak ([string]$Script:Cfg.BreakTaskName))) {
+        $Script:Cfg.BreakTaskId = ""; $Script:Cfg.BreakTaskName = ""
+    }
+    if (Test-IsBreak ([string]$Script:Cfg.LastTaskName)) { $Script:Cfg.LastTaskId = ""; $Script:Cfg.LastTaskName = "" }
+    $Script:BreakFindAt = [DateTime]::MinValue
+}
+Repair-BreakTask
 function Get-BreakTotal {
     $sum = 0.0
     foreach ($r in (Get-BreakdownRows)) { if (Test-IsBreak $r.Name) { $sum += $r.Sec } }
@@ -191,6 +214,7 @@ function Get-BreakTotal {
 # the total doesn't dip until the next refresh.
 function Fold-RunningIntoRecords {
     if (-not $Script:RecordsLoaded -or -not $Script:TaskId) { return }
+    if (-not (Test-RunIsToday)) { $Script:WeekAt = [DateTime]::MinValue; return }     # yesterday's: read it back instead
     $live = Get-LiveTaskToday
     if (-not $Script:TodayByTask.ContainsKey($Script:TaskId)) {
         $Script:TodayByTask[$Script:TaskId] = @{ Name = $Script:TaskName; Sec = 0 }

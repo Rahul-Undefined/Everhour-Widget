@@ -2,7 +2,7 @@
 #  CONFIG
 # ===========================================================================
 $Script:Defaults = [ordered]@{
-    ConfigVersion       = 7
+    ConfigVersion       = 8
     ApiKey              = ""      # legacy plain-text key; migrated to ApiKeyProtected
     ApiKeyProtected     = ""
     OnboardingDone      = $false
@@ -27,7 +27,7 @@ $Script:Defaults = [ordered]@{
     Animations          = $true
     EdgeLights          = $true
     RedWhenStopped      = $true
-    BreakKeywords       = "break, lunch"
+    BreakKeywords       = "Break Time"    # the break task's exact name (more than one: commas)
     BreakLimitMinutes   = 60
     AlwaysOnTop         = $false
     HideFromCapture     = $true   # invisible in screen shares / screenshots
@@ -119,7 +119,7 @@ function Merge-Team($cfg, $team, [bool]$fresh) {
 function Read-Config {
     $cfg = [ordered]@{}
     foreach ($k in $Script:Defaults.Keys) { $cfg[$k] = $Script:Defaults[$k] }
-    $ver = 7
+    $ver = 8
     # the settings file, or yesterday's copy if a power cut left it unreadable
     $saved = $null
     foreach ($f in @($ConfigPath, "$ConfigPath.bak")) {
@@ -161,7 +161,12 @@ function Read-Config {
         # v8.7: closer to real time - the old 20 s default refresh becomes 10 s
         if ([int]$cfg.RefreshSeconds -eq 20) { $cfg.RefreshSeconds = 10 }
     }
-    $cfg.ConfigVersion = 7
+    if ($ver -lt 8) {
+        # v9.9: a break is the task with exactly this name. Words found anywhere
+        # in a name made "Cost breakdown" a break too.
+        $cfg.BreakKeywords = "Break Time"
+    }
+    $cfg.ConfigVersion = 8
     $Script:Team = Read-Team
     if ($Script:Team) { Merge-Team $cfg $Script:Team ($null -eq $saved) }
     return $cfg
@@ -187,7 +192,8 @@ function Normalize-Config {
     if (-not (Parse-HHmm $c.WorkStart)) { $c.WorkStart = "09:30" }
     if (-not (Parse-HHmm $c.WorkEnd))   { $c.WorkEnd   = "18:30" }
     if ($null -eq $c.WorkDays) { $c.WorkDays = "Mon,Tue,Wed,Thu,Fri" }
-    if ($null -eq $c.BreakKeywords) { $c.BreakKeywords = "break, lunch" }
+    # empty, or the old words (an older team package): the name everyone uses
+    if (([string]$c.BreakKeywords).Trim() -in @("", "break, lunch")) { $c.BreakKeywords = "Break Time" }
     if ($null -eq $c.LockKeepWords) { $c.LockKeepWords = $Script:Defaults.LockKeepWords }
     try { $c.FocusMinutes      = [int](Limit $c.FocusMinutes 5 180) }      catch { $c.FocusMinutes = 25 }
     try { $c.FocusBreakMinutes = [int](Limit $c.FocusBreakMinutes 0 60) }  catch { $c.FocusBreakMinutes = 5 }

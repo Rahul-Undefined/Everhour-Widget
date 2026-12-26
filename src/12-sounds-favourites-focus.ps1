@@ -88,9 +88,9 @@ function Check-Focus {
         $Script:FocusPhase = "rest"
         $Script:FocusLen = $rest * 60
         $Script:FocusEnd = (Get-Date).AddMinutes($rest)
-        $Script:FocusWork = @{ Id = $Script:TaskId; Name = $Script:TaskName }
-        if ($auto -and $Script:Cfg.BreakTaskId -and $Script:IsRunning -and -not (Test-IsBreak $Script:TaskName)) {
-            Start-Timer $Script:Cfg.BreakTaskId $Script:Cfg.BreakTaskName "" "Break started"
+        $Script:FocusWork = @{ Id = $Script:TaskId; Name = $Script:TaskName; Comment = [string]$Script:TimerComment }
+        if ($auto -and $Script:Cfg.BreakTaskId -and $Script:IsRunning -and $Script:TaskId -ne "none" -and -not (Test-IsBreak $Script:TaskName)) {
+            Start-Timer $Script:Cfg.BreakTaskId $Script:Cfg.BreakTaskName "" "Break started" $Script:TaskId
             Show-Balloon "Focus session done" "Break started for $rest min. I'll tell you when it's over." ""
         } else {
             Show-Balloon "Focus session done" "Time for a $rest-minute break." ""
@@ -100,7 +100,7 @@ function Check-Focus {
         Play-Sound "chime"
         $w = $Script:FocusWork
         if ($auto -and $w -and $w.Id -and $Script:IsRunning -and (Test-IsBreak $Script:TaskName)) {
-            Start-Timer $w.Id $w.Name "" "Back to work"
+            Start-Timer $w.Id $w.Name $w.Comment "Back to work" $Script:TaskId
             Show-Balloon "Break over" "Back to $($w.Name)." ""
         } else {
             Show-Balloon "Break over" "Ready for the next focus session?" "focus"

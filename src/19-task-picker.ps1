@@ -170,7 +170,7 @@ function Show-TaskPicker([switch]$AddTime) {
 
     $y = 100 + $listH + 12
     $Script:PK = @{ Form = $f; Tb = $tb; Lb = $lb; Items = (New-Object System.Collections.ArrayList); Recent = @(); Query = ""
-                    AddTime = [bool]$AddTime; Date = (Get-Date).Date; Minutes = 30; Busy = $false }
+                    AddTime = [bool]$AddTime; Date = (Get-Date).Date; Minutes = 30; Busy = $false; Unsure = $null }
     if ($AddTime) {
         $f.Controls.Add((New-Caps "When" 22 $y)); $y += 22
         $dc = New-Chips @(@{ L = "Today"; V = 0 }, @{ L = "Yesterday"; V = 1 }) 22 $y 200 {

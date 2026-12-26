@@ -26,18 +26,24 @@ function Test-OnTheClock {
     return (Test-WorkTime (Get-Date))
 }
 
-# No break task learned yet: look one up by the break words, quietly.
+# No break task learned yet: look it up by its name, quietly.
 function Find-BreakTask {
     if ($Script:Cfg.BreakTaskId -or -not $Script:UserId) { return }
     if (((Get-Date) - $Script:BreakFindAt).TotalMinutes -lt 30) { return }
     $Script:BreakFindAt = Get-Date
     $kw = @(([string]$Script:Cfg.BreakKeywords) -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ }) | Select-Object -First 1
     if (-not $kw) { return }
-    Invoke-Api -Requests @(@{ Name = "bfind"; Path = "/tasks/search?query=$([System.Uri]::EscapeDataString($kw))&limit=20" }) -OnDone {
+    Invoke-Api -Requests @(@{ Name = "bfind"; Path = "/tasks/search?query=$([System.Uri]::EscapeDataString($kw))&limit=100" }) -OnDone {
         param($m)
         $r = $m["bfind"]
+        if (-not $r -or -not $r.Ok) { $Script:BreakFindAt = (Get-Date).AddMinutes(-29) }     # no answer: again in a minute
         if (-not $r -or -not $r.Ok -or $Script:Cfg.BreakTaskId) { return }
-        $hit = @($r.Data) | Where-Object { $_ -and $_.id -and (Test-IsBreak ([string]$_.name)) } | Select-Object -First 1
+        # exactly that name. More than one: an open task before a finished one,
+        # then the one you have the most time on
+        $me = [string]$Script:UserId
+        $hit = @($r.Data) | Where-Object { $_ -and $_.id -and (Test-IsBreak ([string]$_.name)) } |
+               Sort-Object @{ Expression = { $_.status -in @("completed", "closed") } }, @{ Expression = { try { [int]$_.time.users.$me } catch { 0 } }; Descending = $true } |
+               Select-Object -First 1
         if ($hit) {
             $Script:Cfg.BreakTaskId = [string]$hit.id
             $Script:Cfg.BreakTaskName = [string]$hit.name
@@ -78,7 +84,7 @@ function Test-MicInUse {
 # Does locking the screen now mean a break?
 function Test-LockBreaks {
     if (-not $Script:Cfg.BreakOnLock -or -not $Script:IsRunning -or $Script:LastError -eq "AUTH") { return $false }
-    if (Test-IsBreak $Script:TaskName) { return $false }
+    if ($Script:TaskId -eq "none" -or (Test-IsBreak $Script:TaskName)) { return $false }
     if (-not (Test-OnTheClock)) { return $false }
     if ((Test-KeepsWorking $Script:TaskName) -or (Test-KeepsWorking ([string]$Script:TimerComment))) {
         Write-Log "Screen locked: timer left running (meeting / offline work)"; return $false
@@ -107,7 +113,7 @@ function Check-LockStart {
     } elseif (Test-LockBreaks) {
         $Script:LockBreak = @{ Id = $Script:TaskId; Name = $Script:TaskName; Comment = [string]$Script:TimerComment
                                BreakId = ""; BreakName = ""; Started = $false; TriedAt = [DateTime]::MinValue
-                               LockedAt = $Script:LockedAt; StartedAt = $null; UnlockedAt = $null; Tries = 0; Restart = $false }
+                               LockedAt = $Script:LockedAt; StartedAt = $null; UnlockedAt = $null; Tries = 0; Asks = 0; Restart = $false }
     }
     Try-LockBreak
 }
@@ -115,23 +121,39 @@ function Check-LockStart {
 # Start the break; retried while still locked (sleep can cut the network).
 function Try-LockBreak {
     $lb = $Script:LockBreak
-    if (-not $lb -or $lb.Started -or $Script:ActionBusy) { return }
-    if (((Get-Date) - $lb.TriedAt).TotalSeconds -lt 10) { return }
-    $lb.TriedAt = Get-Date
+    if (-not $lb -or $lb.Started -or $Script:ActionBusy -or (Get-Date) -lt $Script:BackoffUntil) { return }
+    if (((Get-Date) - $lb.TriedAt).TotalSeconds -lt $(if ($lb.Asks -gt 12) { 60 } else { 10 })) { return }
+    $lb.TriedAt = Get-Date; $lb.Asks++
     if (-not $Script:Cfg.BreakTaskId) { Find-BreakTask; return }    # tries again next round
     $lb.BreakId = [string]$Script:Cfg.BreakTaskId; $lb.BreakName = [string]$Script:Cfg.BreakTaskName
     $Script:ActionBusy = $true
     $Script:LockAsk = $lb
     $body = @{ task = $lb.BreakId; userDate = (Get-Date).ToString("yyyy-MM-dd"); comment = "Screen inactive" }
-    Invoke-Api -Requests @(@{ Name = "lockbreak"; Path = "/timers"; Method = "Post"; Body = $body }) -OnDone {
+    # Looks first. The break takes over from the task that was running at the
+    # lock and from no other (it may have been switched on the phone); and if an
+    # earlier try got through after all, it isn't started twice.
+    Invoke-Api -Requests @(@{ Name = "now"; Path = "/timers/current" },
+                           @{ Name = "lockbreak"; Path = "/timers"; Method = "Post"; Body = $body; Need = $true; Unless = $lb.BreakId; Only = $lb.Id }) -OnDone {
         param($m)
         $Script:ActionBusy = $false
         $r = $m["lockbreak"]
         $lb = $Script:LockAsk; $Script:LockAsk = $null
-        if ($r -and $r.Ok -and $lb) {
+        $theirs = $r -and ($r.Code -eq -2 -or ($r.Skipped -and [string]$r.Data.comment -ne "Screen inactive"))
+        if ($theirs) {
+            if ($Script:LockBreak -eq $lb) { $Script:LockBreak = $null }
+            if ($Script:LockResume -eq $lb) { $Script:LockResume = $null }
+            Write-Log "Screen locked: the timer was changed somewhere else, left as it is"
+        } elseif ($r -and $r.Code -in @(400, 403, 404) -and $lb -and -not $lb.Asked) {
+            # a break task that is gone or closed: look for it once more
+            $lb.Asked = $true
+            $Script:Cfg.BreakTaskId = ""; $Script:Cfg.BreakTaskName = ""; $Script:BreakFindAt = [DateTime]::MinValue
+            Save-Config
+            Write-Log "Break task not accepted ($($r.Code)): looking it up again"
+        } elseif ($r -and $r.Ok -and $lb) {
             # maybe unlocked meanwhile: then $lb is LockResume by now, and the next poll switches back
             $lb.Started = $true
             $lb.StartedAt = Get-Date
+            if ($r.Skipped) { try { $lb.StartedAt = $r.At.AddSeconds(-[int]$r.Data.duration) } catch { } }
             if ($r.Data -and $r.Data.status -eq "active") { Apply-TimerData $r.Data $r.At }
             Save-LockBreak $lb
             Write-Log "Screen locked: break started"
@@ -196,7 +218,7 @@ function Check-LockResume {
         return
     }
     $Script:ResumeTry = $lr
-    Start-Timer $lr.Id $lr.Name $lr.Comment "Welcome back"
+    Start-Timer $lr.Id $lr.Name $lr.Comment "Welcome back" $lr.BreakId
 }
 # The switch back to the task went through, or didn't: then again after the next poll.
 function Complete-Resume([bool]$Ok) {
@@ -216,7 +238,7 @@ function Show-BreakGap($lr) {
     $late = [int][Math]::Floor(($from - $lr.LockedAt).TotalMinutes)
     $over = if ($lr.StartedAt -and -not $lr.Restart) { [int][Math]::Floor(((Get-Date) - $lr.UnlockedAt).TotalMinutes) } else { 0 }
     if ($late -ge 2) {
-        $why = if ($lr.BreakId) { "Everhour couldn't be reached while the screen was locked" } else { "The widget doesn't know your break task yet (start it once)" }
+        $why = if ($lr.BreakId) { "Everhour couldn't be reached while the screen was locked" } else { "There's no task named '$(([string]$Script:Cfg.BreakKeywords -split ',')[0].Trim())' for you in Everhour" }
         Write-Log "Lock break: $late min not counted as break"
         Show-Balloon "Your break is missing $late min" "$why, so that time stayed on $($lr.Name)." ""
     } elseif ($over -ge 2) {

@@ -1,4 +1,4 @@
 {
-    "version":  "9.8",
-    "notes":  "Setup opens Everhour on your API Token page and connects when you copy it. More reliable breaks when you lock the screen. The widget restarts itself if it ever freezes. Updates are signed. Voice commands removed."
+    "version":  "9.9",
+    "notes":  "Only the task named Break Time counts as a break, and time is never added twice when the connection drops."
 }

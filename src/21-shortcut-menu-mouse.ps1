@@ -113,7 +113,7 @@ $menu.Add_Opening({
         New-SubItem $miFavs $nm { Start-Fav ([int]$this.Tag) } $i
     }
     if ($favs.Count -eq 0) { New-SubItem $miFavs "Pin tasks with the star in the task picker" $null $null $false }
-    if ($Script:IsRunning) {
+    if ($Script:IsRunning -and $Script:TaskId -ne "none") {
         $pinned = Test-Fav $Script:TaskId
         New-SubItem $miFavs $(if ($pinned) { "Unpin the running task" } else { "Pin the running task" }) { Toggle-Fav $Script:TaskId $Script:TaskName }
     }

@@ -1,4 +1,4 @@
-EVERHOUR DESKTOP WIDGET  (v9.8)
+EVERHOUR DESKTOP WIDGET  (v9.9)
 ===============================
 
 Shows the Everhour task you are tracking, live, on your desktop.
@@ -41,8 +41,8 @@ WHAT THE COLOURS MEAN
                        day (as in Everhour); "session" is this run on its own,
                        shown when you came back to a task. The dots round the
                        edge fill up once a minute.
-  Teal, with a cup     you're on a break (a task whose name contains
-                       "break" or "lunch" - change the words in Settings).
+  Teal, with a cup     you're on a break (the task named "Break Time";
+                       you can change the name in Settings).
                        The bar shows how much of your daily break is used.
   Red / orange, fast   your breaks today went over the allowance (1 hour by
                        default).

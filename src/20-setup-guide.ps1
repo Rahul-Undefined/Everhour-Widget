@@ -171,14 +171,14 @@ function Draw-ScenePaste($g, [double]$t) {
 # A widget frame drawn with sample data, for the guide.
 $Script:DemoVars = @("IsRunning", "TaskId", "TaskName", "BaseDuration", "TimerToday", "LastPollAt", "RecordsLoaded", "WeekLoaded",
                      "TodayByTask", "TodayRecordsTotal", "WeekRecordsTotal", "FirstPollDone", "LastError", "IsExpanded", "Hover",
-                     "Toast", "Hits", "StoppedSince", "FocusPhase")
+                     "Toast", "Hits", "StoppedSince", "FocusPhase", "TimerDate")
 $Script:DemoPal = $null
 function Build-DemoFrame([string]$mode, [double]$t) {
     $saved = @{}
     foreach ($n in $Script:DemoVars) { $saved[$n] = (Get-Variable -Scope Script -Name $n).Value }
     try {
         $Script:FirstPollDone = $true; $Script:LastError = ""; $Script:IsExpanded = $false; $Script:Hover = ""; $Script:Toast = ""; $Script:FocusPhase = ""
-        $Script:RecordsLoaded = $true; $Script:LastPollAt = Get-Date
+        $Script:RecordsLoaded = $true; $Script:LastPollAt = Get-Date; $Script:TimerDate = ""
         $Script:TodayByTask = @{ "d1" = @{ Name = "Website redesign"; Sec = 7800 }; "d2" = @{ Name = "Break Time"; Sec = 1200 } }
         $Script:TodayRecordsTotal = 9000
         switch ($mode) {

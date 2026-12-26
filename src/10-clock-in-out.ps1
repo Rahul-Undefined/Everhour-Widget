@@ -105,17 +105,20 @@ function Clock-Out {
     Set-Toast "Clocking out..." 20
     $reqs = @()
     if ($Script:IsRunning) { $reqs += @{ Name = "stop"; Path = "/timers/current"; Method = "Delete" } }
-    $reqs += @{ Name = "cout"; Path = "/users/$($Script:UserId)/timecards/clock-out"; Method = "Post" }
+    # not clocked out while the timer still runs: its time would go on counting
+    $reqs += @{ Name = "cout"; Path = "/users/$($Script:UserId)/timecards/clock-out"; Method = "Post"; Need = $true }
     Invoke-Api -Requests $reqs -OnDone {
         param($m)
         $Script:ClockBusy = $false
-        if ($m["stop"] -and $m["stop"].Ok) { Apply-TimerData $null; $Script:FocusPhase = "" }
+        if ($m["stop"] -and $m["stop"].Ok) { Apply-TimerData $null $m["stop"].At; $Script:FocusPhase = "" }
         $r = $m["cout"]
         if ($r -and $r.Ok) {
             if ($r.Data -and ($r.Data.clockIn -or $r.Data.history)) { Apply-Timecard $r.Data }
             if ($Script:ClockState -ne "out") { $Script:ClockState = "out"; $Script:ClockOutAt = Get-Date }
             Play-Sound "stop"
             Set-Toast "Clocked out" 3
+        } elseif ($m["stop"] -and -not $m["stop"].Ok) {
+            Set-Toast "Timer didn't stop - try again" 6 -IsError
         } else {
             Set-Toast (Get-ClockError $r "out") 5 -IsError
         }

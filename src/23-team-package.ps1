@@ -23,8 +23,8 @@ function Build-Page-team($p) {
         $Script:Cfg.WorkDays = (@($order | Where-Object { @($v) -contains $_ })) -join ","
     } -Multi)
     $y = Below $ch
-    [void](Add-HubCtrl $p (New-Caps "A task is a break when its name has" 24 $y)); $y += 22
-    $H.TeamBreak = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "break, lunch"; [void](Add-HubCtrl $p $H.TeamBreak); $y += 42
+    [void](Add-HubCtrl $p (New-Caps "Break task (exact name in Everhour)" 24 $y)); $y += 22
+    $H.TeamBreak = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "Break Time"; [void](Add-HubCtrl $p $H.TeamBreak); $y += 42
     [void](Add-HubCtrl $p (New-Caps "Screen lock never breaks tasks with" 24 $y)); $y += 22
     $H.TeamKeep = New-TextBox 24 $y 352 ([string]$Script:Cfg.LockKeepWords) "meeting, call, training"; [void](Add-HubCtrl $p $H.TeamKeep); $y += 42
     [void](Add-HubCtrl $p (New-Caps "Daily break allowance" 24 $y)); $y += 22
@@ -61,7 +61,7 @@ function Save-TeamPackage {
     $say = { param($t, $c) $H.TeamNote.ForeColor = $c; $H.TeamNote.Text = $t; $H.TeamNote.Refresh() }
     $ws = $H.TeamStart.Text.Trim(); $we = $H.TeamEnd.Text.Trim()
     if (-not (Parse-HHmm $ws) -or -not (Parse-HHmm $we)) { & $say "Write the work hours like 09:30 and 18:30." $UI.Danger; return }
-    if (-not $H.TeamBreak.Text.Trim()) { & $say "Give at least one word that marks a break task." $UI.Danger; return }
+    if (-not $H.TeamBreak.Text.Trim()) { & $say "Give the break task's name." $UI.Danger; return }
     $Script:TeamDraft.Name = $H.TeamName.Text.Trim()
     $Script:Cfg.WorkStart = $ws; $Script:Cfg.WorkEnd = $we
     $Script:Cfg.BreakKeywords = $H.TeamBreak.Text.Trim(); $Script:Cfg.LockKeepWords = $H.TeamKeep.Text.Trim()

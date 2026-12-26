@@ -116,7 +116,8 @@ function Get-Mode {
     if ($Script:IsRunning) {
         if (Test-IsBreak $Script:TaskName) {
             $limit = [double]$Script:Cfg.BreakLimitMinutes * 60
-            if ($limit -gt 0 -and (Get-BreakTotal) -gt $limit) { return "overbreak" }
+            # a break left running since yesterday is over the limit by itself
+            if ($limit -gt 0 -and [Math]::Max((Get-BreakTotal), (Get-LiveElapsed)) -gt $limit) { return "overbreak" }
             return "break"
         }
         return "work"
@@ -629,7 +630,7 @@ function Build-Frame($Pal, [string]$Mode) {
     $today = Get-TodayTotal
     $hasToday = $Script:RecordsLoaded -or $Script:IsRunning
     $isBreak = ($Mode -eq "break" -or $Mode -eq "overbreak")
-    $breakSec = if ($isBreak) { Get-BreakTotal } else { 0 }
+    $breakSec = if ($isBreak) { [Math]::Max((Get-BreakTotal), (Get-LiveElapsed)) } else { 0 }
     $limit = [double]$cfg.BreakLimitMinutes * 60
     $showBar = ($showToday -and $target -gt 0) -or ($isBreak -and $limit -gt 0)
     $stoppedShow = ($Mode -eq "stopped")
