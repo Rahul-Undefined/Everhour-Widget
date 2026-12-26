@@ -5818,7 +5818,8 @@ function New-UpdateCard([int]$x, [int]$y) {
     $p = New-PaintPanel $x $y 352 110
     $b = New-FlatButton -Text "" -X 14 -Y 58 -W 324 -H 38 -Primary
     $b.BackColor = $UI.Card; $b.FlatAppearance.MouseOverBackColor = $UI.Card; $b.FlatAppearance.MouseDownBackColor = $UI.Card
-    $b.Add_Click({ Use-UpdateButton })
+    $b.TabStop = $false      # never the key's target: a stray Space or Enter must not restart the widget
+    $b.Add_Click({ $Script:Hub.Form.ActiveControl = $null; Use-UpdateButton })
     $b.Tag = @{ Hover = $false; Primary = $true }
     $b.Add_MouseEnter({ $this.Tag.Hover = $true; $this.Invalidate() })
     $b.Add_MouseLeave({ $this.Tag.Hover = $false; $this.Invalidate() })
