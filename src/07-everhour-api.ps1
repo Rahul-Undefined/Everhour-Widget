@@ -97,6 +97,9 @@ function Get-PollInterval {
     return $n * $Script:PollJitter
 }
 
+# What the widget is busy with, for the log if it ever gets stuck there.
+function Set-Doing([string]$what) { if ($Script:HasWinApi) { [EhPulse]::Doing = $what } }
+
 function Pump-Jobs {
     for ($i = $Script:Jobs.Count - 1; $i -ge 0; $i--) {
         $j = $Script:Jobs[$i]
@@ -108,6 +111,7 @@ function Pump-Jobs {
         $map = @{}
         foreach ($r in $results) { if ($r) { $map[[string]$r.Name] = $r; Note-ApiResult $r } }
         if ($j.OnDone) {
+            Set-Doing "an answer from Everhour: $($map.Keys -join ', ')"
             try { & $j.OnDone $map } catch { Write-Log "Callback failed: $($_.Exception.Message) @ $($_.InvocationInfo.ScriptLineNumber)" }
         }
     }
@@ -116,6 +120,6 @@ function Pump-Jobs {
 # Runs inside every message loop, including open dialogs.
 $Script:JobTimer = New-Object System.Windows.Forms.Timer
 $Script:JobTimer.Interval = 120
-$Script:JobTimer.Add_Tick({ Pump-Jobs })
+$Script:JobTimer.Add_Tick({ if ($Script:HasWinApi) { [EhPulse]::Beat() }; Pump-Jobs })
 $Script:JobTimer.Start()
 

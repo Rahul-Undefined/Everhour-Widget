@@ -12,10 +12,11 @@ Double-click:  Install Everhour Widget.cmd
    be deleted afterwards)
 ...or, to run it straight from this folder:  Start Everhour Widget.cmd
 
-A short animated guide then shows you exactly where your API token is in
-Everhour (your name at the bottom-left > My Profile > Application Access >
-copy API Token), checks it, and asks a few questions to make the widget
-yours.
+Press Get started: your browser opens Everhour on the page with your API
+Token. Sign in if it asks, scroll to Application Access and copy the token.
+The widget notices it, checks it and connects by itself, then asks a few
+questions to make it yours. (Lost the page? Press "Open the Everhour page
+again", or in Everhour: your name at the bottom-left > My Profile.)
 
 The widget starts by itself every time you log in to Windows - silently,
 with no black console windows. Nothing appears in your taskbar.
@@ -29,7 +30,7 @@ GIVING IT TO YOUR TEAM
 Run:  Make Team Package.bat
 It asks once for your company's work hours, breaks and target, and makes
 Share\Everhour Widget.zip. On their laptop people unzip it, double-click
-"Install Everhour Widget.cmd" and paste their own API token - nothing else.
+"Install Everhour Widget.cmd" and copy their own API token - nothing else.
 Your token and settings are NOT included - they live only on your PC.
 (Build Share Folder.bat makes the same zip without company answers.)
 

@@ -304,9 +304,9 @@ function New-TutorialStage([int]$x, [int]$y, [int]$w, [int]$h) {
         $sc = [single]($s.Width / 512.0)
         $g.ScaleTransform($sc, $sc)
         try {
-            if ($t -lt 6.4) { Draw-SceneProfile $g $t; $cap = "1  Open My Profile" }
-            elseif ($t -lt 13.6) { Draw-SceneToken $g ($t - 6.4); $cap = "2  Copy the API Token" }
-            else { Draw-ScenePaste $g ($t - 13.6); $cap = "3  Paste it below" }
+            if ($t -lt 7.2) { Draw-SceneToken $g $t; $cap = "1  Scroll down, copy the API Token" }
+            elseif ($t -lt 12.8) { Draw-ScenePaste $g ($t - 7.2); $cap = "2  It connects by itself" }
+            else { Draw-SceneProfile $g ($t - 12.8); $cap = "Another page opened? Go this way" }
             Draw-Pill $g $cap ([System.Drawing.Color]::FromArgb(230, 20, 20, 24)) ([System.Drawing.Color]::White) 10 200
         } catch { }
     })
@@ -487,9 +487,15 @@ function Build-Page-welcome($p) {
 
 function Build-Page-connect($p) {
     $H = $Script:Hub
-    $y = Add-Hero $p "Connect Everhour" "Copy your personal API token from Everhour and paste it here."
+    $setup = ($H.Mode -eq "setup")
+    $y = Add-Hero $p "Connect Everhour" $(if ($setup) { "Everhour opens in your browser, on the page with your API Token. Copy it there and this window does the rest." }
+                                          else { "Open your Everhour profile and copy the API Token there. This window does the rest." })
     [void](Add-HubCtrl $p (New-TutorialStage 24 $y 352 162))
     $y += 172
+    $bo = New-FlatButton -Text $(if ($setup) { "Open the Everhour page again" } else { "Open my Everhour page" }) -X 24 -Y $y -W 352 -H 34
+    $bo.Add_Click({ Open-TokenPage })
+    [void](Add-HubCtrl $p $bo)
+    $y += 42
     $kb = New-TextBox 24 ($y + 2) 256 "" "Paste your API token"
     $kb.UseSystemPasswordChar = $true
     [void](Add-HubCtrl $p $kb)
@@ -513,19 +519,62 @@ function Build-Page-connect($p) {
         $who = if ($Script:UserName) { " as $($Script:UserName)" } else { "" }
         $H.KeyStatus.ForeColor = $UI.Good
         $H.KeyStatus.Text = "Connected$who. Paste a new token only if you want to change it."
-    } elseif (-not $RenderPreview) {
-        try {
-            $clip = [System.Windows.Forms.Clipboard]::GetText().Trim()
-            # only something shaped like an Everhour token (hex groups joined by
-            # dashes) - never a random password or another service's key
-            if ($clip -match '^[0-9a-fA-F]{4,}(-[0-9a-fA-F]{4,}){3,}$' -and $clip.Length -le 80) {
-                $kb.Text = $clip
-                $H.KeyStatus.ForeColor = $UI.Good
-                $H.KeyStatus.Text = "Found a token on your clipboard - press Connect."
-            }
-        } catch { }
+    } else {
+        $H.KeyStatus.Text = "Asked to sign in first? Sign in, then press the button above once more."
+        $clip = if ($RenderPreview) { "" } else { Get-ClipToken }
+        if ($clip) {
+            $kb.Text = $clip
+            $H.KeyStatus.ForeColor = $UI.Good
+            $H.KeyStatus.Text = "Found a token on your clipboard - press Connect."
+        }
     }
+    $H.ClipSeq = Get-ClipSeq
     return "Connect"
+}
+
+# Only something shaped like an Everhour token (hex groups joined by dashes) -
+# never a random password or another service's key.
+function Get-ClipToken {
+    try {
+        $c = [System.Windows.Forms.Clipboard]::GetText().Trim()
+        if ($c.Length -le 80 -and $c -match '^[0-9a-fA-F]{4,}(-[0-9a-fA-F]{4,}){3,}$') { return $c }
+    } catch { }
+    return ""
+}
+# Windows counts every copy; looking at the number doesn't open the clipboard.
+function Get-ClipSeq { if ($Script:HasWinApi) { try { return [EhWin]::GetClipboardSequenceNumber() } catch { } }; return 0 }
+
+# Opens the browser on Everhour's profile page. Someone who isn't signed in
+# gets Everhour's sign-in page and then its home page, so the button stays.
+# In the setup the window steps aside, so it doesn't cover the page.
+function Open-TokenPage {
+    $H = $Script:Hub
+    $H.Opened = $true; $H.OpenAt = $null
+    try { Start-Process $TokenPage -ErrorAction Stop }
+    catch {
+        Write-Log "Browser didn't open: $($_.Exception.Message)"
+        if ($H.KeyStatus) { $H.KeyStatus.ForeColor = $UI.Danger; $H.KeyStatus.Text = "Your browser didn't open. Go to app.everhour.com, click your name (bottom-left), My Profile." }
+        return
+    }
+    if ($H.Mode -eq "setup") {
+        $wa = [System.Windows.Forms.Screen]::FromControl($H.Form).WorkingArea
+        $H.MoveTo = $wa.Right - $H.Form.Width - (Px 16); $H.Aside = $true
+    }
+}
+
+# While the Connect page is open: a token that was just copied goes in by itself.
+function Watch-ForToken {
+    $H = $Script:Hub
+    if ($H.PageName -ne "connect" -or $H.Busy -or $H.Slide -or -not $H.KeyBox -or $H.KeyBox.IsDisposed) { return }
+    if ($H.OpenAt -and $H.Clock.Elapsed.TotalSeconds -ge $H.OpenAt) { Open-TokenPage; return }
+    $n = Get-ClipSeq
+    if ($n -eq $H.ClipSeq) { return }
+    $H.ClipSeq = $n
+    $t = Get-ClipToken
+    if (-not $t) { return }
+    $H.KeyBox.Text = $t
+    $H.Form.Activate()
+    Hub-Connect
 }
 
 function Build-Page-theme($p) {
@@ -743,8 +792,8 @@ function Build-Page-focusbreaks($p) {
 # ---------------------------------------------------------------------------
 $Script:TourScenes = @(
     @{ ch = "Get started"; img = "hub-setup-welcome"; r = @(325, 752, 145, 50); t = "Install it"; d = "Unzip the package and double-click Install Everhour Widget. A short setup opens; press Get started." }
-    @{ ch = "Get started"; img = "hub-setup-connect"; r = @(30, 188, 440, 205); t = "Find your API token"; d = "In Everhour: your name (bottom-left), My Profile, Application Access, then copy the API Token." }
-    @{ ch = "Get started"; img = "hub-setup-connect"; r = @(30, 398, 440, 48); t = "Paste and connect"; d = "Paste the token and press Connect. If it's on your clipboard, it fills in by itself." }
+    @{ ch = "Get started"; img = "hub-setup-connect"; r = @(30, 188, 440, 262); t = "Everhour opens by itself"; d = "Your browser opens the page with your API Token. Sign in if asked, scroll to Application Access and copy it." }
+    @{ ch = "Get started"; img = "hub-setup-connect"; r = @(30, 450, 440, 48); t = "It connects by itself"; d = "The copied token goes in here and is checked. You can also paste it and press Connect." }
     @{ ch = "Get started"; img = "hub-setup-theme"; r = @(30, 160, 440, 190); t = "Make it yours"; d = "Theme, shape, font, work hours, breaks and target. With a company package these are already set." }
     @{ ch = "Get started"; img = "hub-setup-finish"; r = @(30, 318, 440, 66); t = "Start tracking"; d = "Press Start tracking. From now on the widget starts with Windows by itself." }
     @{ ch = "The widget"; img = "large-running"; r = @(358, 63, 42, 42); t = "Start and stop"; d = "The round button starts or stops the timer. When nothing runs, it resumes your last task." }
@@ -1144,7 +1193,7 @@ function Show-Hub([string]$Mode = "settings", [string]$Page = "") {
     $H = @{ Mode = $Mode; Stack = (New-Object System.Collections.ArrayList); Clock = [Diagnostics.Stopwatch]::StartNew()
             Wheels = @(); Stages = @(); HadKey = -not [string]::IsNullOrWhiteSpace((Get-ApiKey)); KeyOk = $false; Busy = $false
             Done = $false; RunSetup = $false; Current = $null; Old = $null; Slide = $null; PageName = "" }
-    if ($RenderPreview) { $H.HadKey = $true }
+    if ($RenderPreview) { $H.HadKey = -not $setup }
     $Script:Hub = $H
 
     $W = $Script:HubW; $Hh = 660
@@ -1167,7 +1216,7 @@ function Show-Hub([string]$Mode = "settings", [string]$Page = "") {
         $fy = [Math]::Max($wa.Top, [Math]::Min($form.Top, $wa.Bottom - $fh))
     }
     $f.Location = New-Object System.Drawing.Point($fx, $fy)
-    $H.Form = $f
+    $H.Form = $f; $H.HomeX = $fx
 
     # header: back, title, close
     # header in the widget's style: theme gradient with a strip of edge-light dots
@@ -1293,7 +1342,11 @@ function Hub-Go([string]$page, [int]$dir = 1, [switch]$NoAnim, [switch]$Push) {
         $H.Slide = @{ Old = $H.Current; New = $p; Dir = $dir; T0 = $H.Clock.Elapsed.TotalSeconds }
         $H.Current = $p
     }
-    if ($page -eq "connect" -and $H.KeyBox) { $H.KeyBox.Focus() | Out-Null }
+    if ($page -eq "connect" -and $H.KeyBox) {
+        $H.KeyBox.Focus() | Out-Null
+        # first time here: open Everhour's page for them, once the page is in place
+        if ($H.Mode -eq "setup" -and -not $H.Opened -and -not $H.HadKey -and -not $H.KeyOk -and -not $H.KeyBox.Text -and -not $RenderPreview) { $H.OpenAt = $H.Clock.Elapsed.TotalSeconds + 1.2 }
+    } elseif ($H.Aside) { $H.Aside = $false; $H.MoveTo = $H.HomeX }
 }
 
 function Finish-Slide {
@@ -1329,6 +1382,13 @@ function Hub-Tick {
     }
     Tour-Tick
     $H.Frame++
+    if ($H.Frame % 30 -eq 0) { Watch-ForToken }
+    if ($Script:DlgDrag) { $H.MoveTo = $null; $H.Aside = $false }      # they put it where they want it
+    elseif ($null -ne $H.MoveTo) {
+        $d = $H.MoveTo - $H.Form.Left
+        if ([Math]::Abs($d) -lt 3) { $H.Form.Left = $H.MoveTo; $H.MoveTo = $null }
+        else { $H.Form.Left += [int]($d * 0.2 + [Math]::Sign($d)) }
+    }
     if ($H.Frame % 3 -eq 0) { foreach ($st in $H.Stages) { if (-not $st.IsDisposed -and $st.Visible) { $st.Invalidate() } } }
 }
 

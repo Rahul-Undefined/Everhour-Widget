@@ -56,6 +56,7 @@ $PreviousDir  = "$InstallDir.previous"                       # the version befor
 $StartedPath  = Join-Path $ConfigDir "started.json"          # written once a version runs well
 $SkipPath     = Join-Path $ConfigDir "skip-version.txt"      # an update that had to be undone
 $ApiBase      = "https://api.everhour.com"
+$TokenPage    = "https://app.everhour.com/#/account/profile"     # where Everhour shows the API token
 
 function Write-Log([string]$msg) {
     try {
@@ -88,6 +89,7 @@ public static class EhWin {
     [DllImport("gdi32.dll", CharSet=CharSet.Unicode)] public static extern int AddFontResourceEx(string file, uint fl, IntPtr res);
     [DllImport("user32.dll")]   public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
     [DllImport("user32.dll")]   static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]   public static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
     [DllImport("user32.dll")]   static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
 
@@ -222,6 +224,111 @@ public static class EhLock {
             if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock) { if (!locked) { lockedAt = DateTime.Now; } locked = true; seq++; }
             else if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) { locked = false; unlockedAt = DateTime.Now; seq++; }
         }
+    }
+}
+
+// Sounds play on a thread of their own: Windows audio can stall for a while
+// when a headset comes or goes, and the widget must not wait for it.
+public static class EhSound {
+    static readonly object gate = new object();
+    static byte[] next;
+    static bool busy;
+    public static void Play(byte[] wav) {
+        lock (gate) { next = wav; if (busy) { return; } busy = true; }
+        System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+            while (true) {
+                byte[] w;
+                lock (gate) { w = next; next = null; if (w == null) { busy = false; return; } }
+                try { using (System.IO.MemoryStream m = new System.IO.MemoryStream(w)) using (System.Media.SoundPlayer p = new System.Media.SoundPlayer(m)) { p.PlaySync(); } } catch { }
+            }
+        });
+    }
+}
+
+// Looks after the widget's window. When it stops answering for half a minute,
+// this notes in the log where it was stuck and starts a fresh widget. Only looks
+// that came on time count: after sleep, or on a PC too busy to run even this,
+// a late answer says nothing. At most three fresh starts an hour.
+public static class EhPulse {
+    static int beat;
+    static volatile bool on;
+    static System.Threading.Thread ui, dog;
+    public static string Doing = "";
+    public static void Beat() { beat++; }
+    public static void Stop() { on = false; }
+    public static void Start(string exe, string args, string dir, string log, string notes) {
+        if (dog != null) { return; }
+        ui = System.Threading.Thread.CurrentThread; on = true;
+        dog = new System.Threading.Thread(delegate() { try { Watch(exe, args, dir, log, notes); } catch { } });
+        dog.IsBackground = true; dog.Name = "watchdog"; dog.Start();
+    }
+    static void Watch(string exe, string args, string dir, string log, string notes) {
+        int last = beat, missed = 0; bool told = false;
+        System.Diagnostics.Stopwatch w = System.Diagnostics.Stopwatch.StartNew();
+        while (on) {
+            long t0 = w.ElapsedMilliseconds;
+            System.Threading.Thread.Sleep(3000);
+            int b = System.Threading.Thread.VolatileRead(ref beat);
+            if (b != last) {
+                if (told) { Log(log, "The widget is answering again after about " + (missed * 3) + " seconds"); told = false; }
+                last = b; missed = 0; continue;
+            }
+            if (!on) { return; }
+            if (w.ElapsedMilliseconds - t0 > 4500) { continue; }
+            missed++;
+            if (missed == 4) { told = true; Log(log, "The widget stopped answering (" + Doing + "): " + Where()); }
+            if (missed >= 10) {
+                if (!MayRestart(notes)) { Log(log, "Still not answering; it was already restarted three times this hour, so it is left as it is"); return; }
+                Log(log, "Still not answering after half a minute: starting the widget again");
+                System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(exe, args);
+                i.UseShellExecute = false; i.CreateNoWindow = true; i.WorkingDirectory = dir;
+                System.Diagnostics.Process.Start(i);
+                System.Diagnostics.Process.GetCurrentProcess().Kill();
+                return;
+            }
+        }
+    }
+    static bool MayRestart(string notes) {
+        System.Collections.Generic.List<string> keep = new System.Collections.Generic.List<string>();
+        long hourAgo = DateTime.UtcNow.AddHours(-1).Ticks;
+        try { foreach (string s in System.IO.File.ReadAllLines(notes)) { long t; if (long.TryParse(s, out t) && t > hourAgo && t <= DateTime.UtcNow.Ticks) { keep.Add(s); } } } catch { }
+        if (keep.Count >= 3) { return false; }
+        keep.Add(DateTime.UtcNow.Ticks.ToString());
+        try { System.IO.File.WriteAllLines(notes, keep.ToArray()); } catch { return false; }
+        return true;
+    }
+    static void Log(string log, string text) {
+        for (int i = 0; i < 5; i++) {
+            try { System.IO.File.AppendAllText(log, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + text + "\r\n"); return; }
+            catch { System.Threading.Thread.Sleep(100); }
+        }
+    }
+    // The method names on the stuck thread, innermost first - no data. Read on
+    // a helper thread, so a lock held by the stuck one can't stop the watch.
+    static string Where() {
+        string s = "place unknown";
+        System.Threading.Thread t = new System.Threading.Thread(delegate() {
+            try {
+#pragma warning disable 618
+                System.Diagnostics.StackTrace st;
+                ui.Suspend();
+                try { st = new System.Diagnostics.StackTrace(ui, false); } finally { ui.Resume(); }
+                System.Text.StringBuilder sb = new System.Text.StringBuilder(); int n = 0;
+                foreach (System.Diagnostics.StackFrame f in st.GetFrames()) {
+                    System.Reflection.MethodBase m = f.GetMethod();
+                    string c = m == null || m.DeclaringType == null ? "" : m.DeclaringType.FullName;
+                    if (m == null || c.StartsWith("System.Management.Automation.Interpreter")) { continue; }
+                    if (n++ > 0) { sb.Append(" < "); }
+                    sb.Append(c).Append(".").Append(m.Name);
+                    if (n == 12) { break; }
+                }
+                if (n > 0) { s = sb.ToString(); }
+            } catch (Exception e) { s = "place unknown, " + e.GetType().Name; }
+        });
+        t.IsBackground = true; t.Start();
+        if (!t.Join(3000)) { try { ui.Resume(); } catch { } }
+#pragma warning restore 618
+        return s;
     }
 }
 

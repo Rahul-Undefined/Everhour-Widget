@@ -70,8 +70,8 @@ function New-SharePackage([string]$TeamJson = "", [string]$TeamName = "") {
     [void](Copy-AppFiles $ScriptDir $out)
     if ($TeamJson) { [IO.File]::WriteAllText((Join-Path $out $Script:TeamFile), $TeamJson, (New-Object Text.UTF8Encoding($false))) }
     $head = "EVERHOUR WIDGET$(if ($TeamName) { " FOR $($TeamName.ToUpper())" }) - HOW TO INSTALL"
-    $step3 = if ($TeamJson) { "3. A short guide shows you where to copy your own Everhour API token. Paste`r`n   it and press Connect - work hours, breaks and the rest are already set." }
-             else { "3. A short guide shows you where to copy your Everhour API token. Paste it,`r`n   pick a look, done." }
+    $step3 = if ($TeamJson) { "3. Your browser opens Everhour on the page with your own API Token. Sign in,`r`n   scroll to Application Access and copy it - the widget connects by itself.`r`n   Work hours, breaks and the rest are already set." }
+             else { "3. Your browser opens Everhour on the page with your API Token. Sign in,`r`n   scroll to Application Access and copy it - the widget connects by itself.`r`n   Pick a look, done." }
     @"
 $head
 $("=" * $head.Length)

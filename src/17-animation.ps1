@@ -58,8 +58,10 @@ $animTimer.Add_Tick({
         else { $Script:HideP = [Math]::Max(0.0, $Script:HideP - $step) }
     }
     try { $Script:PointerOver = $form.Bounds.Contains([System.Windows.Forms.Cursor]::Position) } catch { $Script:PointerOver = $false }
+    Set-Doing "drawing"
     Update-ModeAndPalette
     if (-not $Script:Dragging) { Render }
+    Set-Doing "after drawing"
     $want = Get-FrameInterval $now
     if ($animTimer.Interval -ne $want) { $animTimer.Interval = $want }
 })

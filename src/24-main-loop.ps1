@@ -5,6 +5,7 @@ $uiTimer = New-Object System.Windows.Forms.Timer
 $uiTimer.Interval = 1000
 $uiTimer.Add_Tick({
     $now = Get-Date
+    Set-Doing "the once-a-second check"
 
     if (($now - $Script:LastPollReq).TotalSeconds -ge (Get-PollInterval)) { Request-Poll }
 
@@ -62,6 +63,7 @@ $uiTimer.Add_Tick({
         Update-ModeAndPalette
         if (-not $Script:Dragging) { Render }
     }
+    Set-Doing "after the once-a-second check"
 })
 
 # Win+D / Show desktop: the desktop comes in front of every normal window,
@@ -129,6 +131,7 @@ $form.Add_Shown({
     $deskTimer.Start()
     if (-not $RenderPreview) { Clear-OldUpdateTemp }
     Update-AnimTimer
+    if ($Script:HasWinApi -and -not $RenderPreview) { [EhPulse]::Start($ConhostExe, (Get-LaunchArgs $ScriptPath), $env:USERPROFILE, $LogPath, (Join-Path $ConfigDir "restarts.txt")) }
     # First run (or first run of a new version): the setup questions. They
     # open just after the widget appears, so every answer shows on it live.
     if (-not $Script:Cfg.OnboardingDone -or [string]::IsNullOrWhiteSpace((Get-ApiKey))) {
@@ -144,6 +147,7 @@ $form.Add_Shown({
 })
 
 $form.Add_FormClosing({
+    if ($Script:HasWinApi) { [EhPulse]::Stop() }
     Report-Start -Closing      # closed by hand soon after an update isn't a failed update
     $uiTimer.Stop(); $secTimer.Stop(); $deskTimer.Stop(); $animTimer.Stop(); $Script:JobTimer.Stop()
     try { if ($Script:Hot) { $Script:Hot.Dispose() } } catch { }

@@ -1,4 +1,4 @@
 {
     "version":  "9.8",
-    "notes":  "Safer updates, signed and checked. Break on screen lock is more reliable. Voice is gone."
+    "notes":  "Setup opens Everhour on your API Token page and connects when you copy it. More reliable breaks when you lock the screen. The widget restarts itself if it ever freezes. Updates are signed. Voice commands removed."
 }

@@ -77,12 +77,13 @@ If you use Everhour timecards, the widget clocks you in and out: the **Clock in 
 - **Themes** — Graphite, Ocean, Midnight, Forest, Sunset, Light
 - **Never freezes** — Everhour calls run in the background; offline shows a tag and keeps counting
 - **Light on the PC** — draws less when nothing moves, when it's covered and on battery, and nothing at all while the screen is locked
+- **Looks after itself** — if the window ever stops answering, it notes where it was stuck in its log and starts again within about half a minute; your timer keeps running in Everhour
 - **Silent start** — no console windows flash at login
 - **High-DPI and multi-monitor** aware; API token stored encrypted (Windows DPAPI)
 
 ## Setup: one question at a time
 
-On first run the widget asks a short series of questions, like setting up a new phone — connect your account (with an animation showing where the API token is), then theme, shape, font, size, work hours, breaks and daily target — and ends with **Start tracking**. Every answer saves on its own and shows on the widget straight away.
+On first run the widget asks a short series of questions, like setting up a new phone — connect your account (Everhour opens in the browser on the page with your API token; copy it and the widget connects by itself), then theme, shape, font, size, work hours, breaks and daily target — and ends with **Start tracking**. Every answer saves on its own and shows on the widget straight away.
 
 <p>
   <img src="docs/hub-setup-connect.png" alt="Connect Everhour" width="240">

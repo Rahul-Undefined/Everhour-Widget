@@ -96,6 +96,7 @@ function Draw-SceneToken($g, [double]$t) {
     $W = 512; $H = 236
     $t = $t % 7.2
     Fill-Round $g (ToColor "#1A1A1C") 0 0 $W $H 12
+    $view = $g.Save()      # the stage draws this shrunk: keep its scale for what follows
     $g.SetClip((New-Object System.Drawing.RectangleF(0, 0, $W, $H)))
     $scroll = (Seg $t 0.7 2.4) * 250
     $g.TranslateTransform(0, [single](-$scroll))
@@ -117,8 +118,7 @@ function Draw-SceneToken($g, [double]$t) {
     $g.DrawRectangle($ip, 335, 375, 11, 13); $g.DrawRectangle($ip, 339, 379, 11, 13); $ip.Dispose()
     Draw-Text $g "Reset Token" (Get-SceneFont 12) (ToColor "#CFCFCF") 372 366 120 36 "Left"
     for ($i = 0; $i -lt 3; $i++) { Fill-Round $g (ToColor "#262629") 24 (430 + $i * 34) 380 22 6 }
-    $g.ResetTransform()
-    $g.ResetClip()
+    $g.Restore($view)
     # scrollbar
     Fill-Round $g (ToColor "#2A2A2D") ($W - 10) 8 4 ($H - 16) 2
     Fill-Round $g (ToColor "#5A5A60") ($W - 10) (8 + ($scroll / 250) * ($H - 16 - 70)) 4 70 2
@@ -141,41 +141,30 @@ function Draw-SceneToken($g, [double]$t) {
     if ($t -gt 6.7) { $fb = New-Object System.Drawing.SolidBrush((A (ToColor "#17171B") ([int](255 * (Seg $t 6.7 7.2))))); $g.FillRectangle($fb, 0, 0, $W, $H); $fb.Dispose() }
 }
 
-# Scene 3: Ctrl+V into the box, Connect, connected.
+# Scene 3: the copied token lands in the box by itself and is checked.
 function Draw-ScenePaste($g, [double]$t) {
     $W = 512; $H = 236
     $t = $t % 5.6
     Fill-Round $g (ToColor "#1A1A1C") 0 0 $W $H 12
     Draw-Text $g "API token" (Get-SceneFont 11) (ToColor "#9A9A9A") 24 40 200 18 "Left"
-    $focus = Seg $t 0.2 0.5
+    $land = Seg $t 0.9 1.3
     Fill-Round $g (ToColor "#222228") 24 62 464 40 6
-    $bp = New-Object System.Drawing.Pen((Mix (ToColor "#33333B") $UI.Accent $focus), 1.5)
+    $bp = New-Object System.Drawing.Pen((Mix (ToColor "#33333B") $UI.Accent $land), 1.5)
     $pp = New-RoundPath 24 62 464 40 6; $g.DrawPath($bp, $pp); $pp.Dispose(); $bp.Dispose()
-    $press = if ($t -gt 0.9 -and $t -lt 1.3) { 1 } else { 0 }
-    $keys = @(@{ T = "Ctrl"; X = 196; W = 60 }, @{ T = "V"; X = 266; W = 44 })
-    foreach ($k in $keys) {
-        $ky = 128 + 3 * $press
-        Fill-Round $g (ToColor "#0E0E11") $k.X (128 + 4) $k.W 38 7
-        Fill-Round $g $(if ($press) { $UI.Accent } else { ToColor "#2C2C34" }) $k.X $ky $k.W 38 7
-        Draw-Text $g $k.T (Get-SceneFont 13 -Bold) ([System.Drawing.Color]::White) $k.X $ky $k.W 38 "Center"
+    if ($t -lt 1.25) {
+        # the copied token flies in from Everhour's page
+        $p = Seg $t 0.2 1.2
+        Draw-Pill $g ([string]([char]0x2022) * 12) $UI.Good ([System.Drawing.Color]::Black) ([single](Lerp 380 40 $p)) ([single](Lerp 4 70 $p)) ([Math]::Min(1, $t * 6))
+    } else {
+        $dots = [int][Math]::Min(26, 10 + ($t - 1.25) * 70)
+        Draw-Text $g ([string]([char]0x2022) * $dots) (Get-SceneFont 14) (ToColor "#E8E8ED") 36 62 440 40 "Left"
     }
-    Draw-Text $g "+" (Get-SceneFont 14 -Bold) (ToColor "#8B8B96") 256 128 10 38 "Center"
-    $dots = [int][Math]::Min(26, [Math]::Max(0, ($t - 1.25) * 70))
-    if ($dots -gt 0) { Draw-Text $g ([string]([char]0x2022) * $dots) (Get-SceneFont 14) (ToColor "#E8E8ED") 36 62 440 40 "Left" }
-    elseif ($t -lt 1.25 -and ([int]($t * 3) % 2 -eq 0)) {
-        $cp = New-Object System.Drawing.Pen((ToColor "#E8E8ED"), 1.5); $g.DrawLine($cp, 37, 72, 37, 92); $cp.Dispose()
+    if ($t -gt 1.5 -and $t -lt 2.6) { Draw-Text $g "Checking with Everhour..." (Get-SceneFont 12.5) (ToColor "#9A9A9A") 26 118 300 30 "Left" }
+    if ($t -ge 2.6) {
+        $ap = [int](255 * (Seg $t 2.6 2.9))
+        Draw-Check $g (A $UI.Good $ap) 26 126 14
+        Draw-Text $g "Connected - you're good to go" (Get-SceneFont 12.5 -Bold) (A $UI.Good $ap) 48 116 300 34 "Left"
     }
-    $pressC = if ($t -gt 2.5 -and $t -lt 2.8) { $UI.AccentH } else { $UI.Accent }
-    Fill-Round $g $pressC 380 186 108 34 7
-    Draw-Text $g "Connect" (Get-SceneFont 12.5 -Bold) ([System.Drawing.Color]::White) 380 186 108 34 "Center"
-    if ($t -gt 2.9) {
-        $ap = [int](255 * (Seg $t 2.9 3.2))
-        Draw-Check $g (A $UI.Good $ap) 26 196 14
-        Draw-Text $g "Connected - you're good to go" (Get-SceneFont 12.5 -Bold) (A $UI.Good $ap) 48 186 300 34 "Left"
-    }
-    $p = Seg $t 1.6 2.4
-    Draw-Cursor $g (Lerp 330 432 $p) (Lerp 150 203 $p)
-    Draw-Ripple $g 432 203 (($t - 2.55) / 0.45)
     if ($t -gt 5.1) { $fb = New-Object System.Drawing.SolidBrush((A (ToColor "#17171B") ([int](255 * (Seg $t 5.1 5.6))))); $g.FillRectangle($fb, 0, 0, $W, $H); $fb.Dispose() }
 }
 

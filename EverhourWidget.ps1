@@ -56,6 +56,7 @@ $PreviousDir  = "$InstallDir.previous"                       # the version befor
 $StartedPath  = Join-Path $ConfigDir "started.json"          # written once a version runs well
 $SkipPath     = Join-Path $ConfigDir "skip-version.txt"      # an update that had to be undone
 $ApiBase      = "https://api.everhour.com"
+$TokenPage    = "https://app.everhour.com/#/account/profile"     # where Everhour shows the API token
 
 function Write-Log([string]$msg) {
     try {
@@ -88,6 +89,7 @@ public static class EhWin {
     [DllImport("gdi32.dll", CharSet=CharSet.Unicode)] public static extern int AddFontResourceEx(string file, uint fl, IntPtr res);
     [DllImport("user32.dll")]   public static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
     [DllImport("user32.dll")]   static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]   public static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n);
     [DllImport("user32.dll")]   static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
 
@@ -222,6 +224,111 @@ public static class EhLock {
             if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionLock) { if (!locked) { lockedAt = DateTime.Now; } locked = true; seq++; }
             else if (e.Reason == Microsoft.Win32.SessionSwitchReason.SessionUnlock) { locked = false; unlockedAt = DateTime.Now; seq++; }
         }
+    }
+}
+
+// Sounds play on a thread of their own: Windows audio can stall for a while
+// when a headset comes or goes, and the widget must not wait for it.
+public static class EhSound {
+    static readonly object gate = new object();
+    static byte[] next;
+    static bool busy;
+    public static void Play(byte[] wav) {
+        lock (gate) { next = wav; if (busy) { return; } busy = true; }
+        System.Threading.ThreadPool.QueueUserWorkItem(delegate {
+            while (true) {
+                byte[] w;
+                lock (gate) { w = next; next = null; if (w == null) { busy = false; return; } }
+                try { using (System.IO.MemoryStream m = new System.IO.MemoryStream(w)) using (System.Media.SoundPlayer p = new System.Media.SoundPlayer(m)) { p.PlaySync(); } } catch { }
+            }
+        });
+    }
+}
+
+// Looks after the widget's window. When it stops answering for half a minute,
+// this notes in the log where it was stuck and starts a fresh widget. Only looks
+// that came on time count: after sleep, or on a PC too busy to run even this,
+// a late answer says nothing. At most three fresh starts an hour.
+public static class EhPulse {
+    static int beat;
+    static volatile bool on;
+    static System.Threading.Thread ui, dog;
+    public static string Doing = "";
+    public static void Beat() { beat++; }
+    public static void Stop() { on = false; }
+    public static void Start(string exe, string args, string dir, string log, string notes) {
+        if (dog != null) { return; }
+        ui = System.Threading.Thread.CurrentThread; on = true;
+        dog = new System.Threading.Thread(delegate() { try { Watch(exe, args, dir, log, notes); } catch { } });
+        dog.IsBackground = true; dog.Name = "watchdog"; dog.Start();
+    }
+    static void Watch(string exe, string args, string dir, string log, string notes) {
+        int last = beat, missed = 0; bool told = false;
+        System.Diagnostics.Stopwatch w = System.Diagnostics.Stopwatch.StartNew();
+        while (on) {
+            long t0 = w.ElapsedMilliseconds;
+            System.Threading.Thread.Sleep(3000);
+            int b = System.Threading.Thread.VolatileRead(ref beat);
+            if (b != last) {
+                if (told) { Log(log, "The widget is answering again after about " + (missed * 3) + " seconds"); told = false; }
+                last = b; missed = 0; continue;
+            }
+            if (!on) { return; }
+            if (w.ElapsedMilliseconds - t0 > 4500) { continue; }
+            missed++;
+            if (missed == 4) { told = true; Log(log, "The widget stopped answering (" + Doing + "): " + Where()); }
+            if (missed >= 10) {
+                if (!MayRestart(notes)) { Log(log, "Still not answering; it was already restarted three times this hour, so it is left as it is"); return; }
+                Log(log, "Still not answering after half a minute: starting the widget again");
+                System.Diagnostics.ProcessStartInfo i = new System.Diagnostics.ProcessStartInfo(exe, args);
+                i.UseShellExecute = false; i.CreateNoWindow = true; i.WorkingDirectory = dir;
+                System.Diagnostics.Process.Start(i);
+                System.Diagnostics.Process.GetCurrentProcess().Kill();
+                return;
+            }
+        }
+    }
+    static bool MayRestart(string notes) {
+        System.Collections.Generic.List<string> keep = new System.Collections.Generic.List<string>();
+        long hourAgo = DateTime.UtcNow.AddHours(-1).Ticks;
+        try { foreach (string s in System.IO.File.ReadAllLines(notes)) { long t; if (long.TryParse(s, out t) && t > hourAgo && t <= DateTime.UtcNow.Ticks) { keep.Add(s); } } } catch { }
+        if (keep.Count >= 3) { return false; }
+        keep.Add(DateTime.UtcNow.Ticks.ToString());
+        try { System.IO.File.WriteAllLines(notes, keep.ToArray()); } catch { return false; }
+        return true;
+    }
+    static void Log(string log, string text) {
+        for (int i = 0; i < 5; i++) {
+            try { System.IO.File.AppendAllText(log, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + text + "\r\n"); return; }
+            catch { System.Threading.Thread.Sleep(100); }
+        }
+    }
+    // The method names on the stuck thread, innermost first - no data. Read on
+    // a helper thread, so a lock held by the stuck one can't stop the watch.
+    static string Where() {
+        string s = "place unknown";
+        System.Threading.Thread t = new System.Threading.Thread(delegate() {
+            try {
+#pragma warning disable 618
+                System.Diagnostics.StackTrace st;
+                ui.Suspend();
+                try { st = new System.Diagnostics.StackTrace(ui, false); } finally { ui.Resume(); }
+                System.Text.StringBuilder sb = new System.Text.StringBuilder(); int n = 0;
+                foreach (System.Diagnostics.StackFrame f in st.GetFrames()) {
+                    System.Reflection.MethodBase m = f.GetMethod();
+                    string c = m == null || m.DeclaringType == null ? "" : m.DeclaringType.FullName;
+                    if (m == null || c.StartsWith("System.Management.Automation.Interpreter")) { continue; }
+                    if (n++ > 0) { sb.Append(" < "); }
+                    sb.Append(c).Append(".").Append(m.Name);
+                    if (n == 12) { break; }
+                }
+                if (n > 0) { s = sb.ToString(); }
+            } catch (Exception e) { s = "place unknown, " + e.GetType().Name; }
+        });
+        t.IsBackground = true; t.Start();
+        if (!t.Join(3000)) { try { ui.Resume(); } catch { } }
+#pragma warning restore 618
+        return s;
     }
 }
 
@@ -688,8 +795,8 @@ function New-SharePackage([string]$TeamJson = "", [string]$TeamName = "") {
     [void](Copy-AppFiles $ScriptDir $out)
     if ($TeamJson) { [IO.File]::WriteAllText((Join-Path $out $Script:TeamFile), $TeamJson, (New-Object Text.UTF8Encoding($false))) }
     $head = "EVERHOUR WIDGET$(if ($TeamName) { " FOR $($TeamName.ToUpper())" }) - HOW TO INSTALL"
-    $step3 = if ($TeamJson) { "3. A short guide shows you where to copy your own Everhour API token. Paste`r`n   it and press Connect - work hours, breaks and the rest are already set." }
-             else { "3. A short guide shows you where to copy your Everhour API token. Paste it,`r`n   pick a look, done." }
+    $step3 = if ($TeamJson) { "3. Your browser opens Everhour on the page with your own API Token. Sign in,`r`n   scroll to Application Access and copy it - the widget connects by itself.`r`n   Work hours, breaks and the rest are already set." }
+             else { "3. Your browser opens Everhour on the page with your API Token. Sign in,`r`n   scroll to Application Access and copy it - the widget connects by itself.`r`n   Pick a look, done." }
     @"
 $head
 $("=" * $head.Length)
@@ -1328,6 +1435,9 @@ function Get-PollInterval {
     return $n * $Script:PollJitter
 }
 
+# What the widget is busy with, for the log if it ever gets stuck there.
+function Set-Doing([string]$what) { if ($Script:HasWinApi) { [EhPulse]::Doing = $what } }
+
 function Pump-Jobs {
     for ($i = $Script:Jobs.Count - 1; $i -ge 0; $i--) {
         $j = $Script:Jobs[$i]
@@ -1339,6 +1449,7 @@ function Pump-Jobs {
         $map = @{}
         foreach ($r in $results) { if ($r) { $map[[string]$r.Name] = $r; Note-ApiResult $r } }
         if ($j.OnDone) {
+            Set-Doing "an answer from Everhour: $($map.Keys -join ', ')"
             try { & $j.OnDone $map } catch { Write-Log "Callback failed: $($_.Exception.Message) @ $($_.InvocationInfo.ScriptLineNumber)" }
         }
     }
@@ -1347,7 +1458,7 @@ function Pump-Jobs {
 # Runs inside every message loop, including open dialogs.
 $Script:JobTimer = New-Object System.Windows.Forms.Timer
 $Script:JobTimer.Interval = 120
-$Script:JobTimer.Add_Tick({ Pump-Jobs })
+$Script:JobTimer.Add_Tick({ if ($Script:HasWinApi) { [EhPulse]::Beat() }; Pump-Jobs })
 $Script:JobTimer.Start()
 
 # ===========================================================================
@@ -2191,8 +2302,7 @@ function Play-Sound([string]$name) {
             $def = $Script:SoundDefs[$name]
             $Script:SoundCache[$name] = [EhWin]::Tone([double[]]$def[0], [double]$def[1], 0.22)
         }
-        $Script:Player = New-Object System.Media.SoundPlayer((New-Object System.IO.MemoryStream(, $Script:SoundCache[$name])))
-        $Script:Player.Play()
+        [EhSound]::Play($Script:SoundCache[$name])
     } catch { }
 }
 
@@ -4344,8 +4454,10 @@ $animTimer.Add_Tick({
         else { $Script:HideP = [Math]::Max(0.0, $Script:HideP - $step) }
     }
     try { $Script:PointerOver = $form.Bounds.Contains([System.Windows.Forms.Cursor]::Position) } catch { $Script:PointerOver = $false }
+    Set-Doing "drawing"
     Update-ModeAndPalette
     if (-not $Script:Dragging) { Render }
+    Set-Doing "after drawing"
     $want = Get-FrameInterval $now
     if ($animTimer.Interval -ne $want) { $animTimer.Interval = $want }
 })
@@ -4661,9 +4773,9 @@ function New-TutorialStage([int]$x, [int]$y, [int]$w, [int]$h) {
         $sc = [single]($s.Width / 512.0)
         $g.ScaleTransform($sc, $sc)
         try {
-            if ($t -lt 6.4) { Draw-SceneProfile $g $t; $cap = "1  Open My Profile" }
-            elseif ($t -lt 13.6) { Draw-SceneToken $g ($t - 6.4); $cap = "2  Copy the API Token" }
-            else { Draw-ScenePaste $g ($t - 13.6); $cap = "3  Paste it below" }
+            if ($t -lt 7.2) { Draw-SceneToken $g $t; $cap = "1  Scroll down, copy the API Token" }
+            elseif ($t -lt 12.8) { Draw-ScenePaste $g ($t - 7.2); $cap = "2  It connects by itself" }
+            else { Draw-SceneProfile $g ($t - 12.8); $cap = "Another page opened? Go this way" }
             Draw-Pill $g $cap ([System.Drawing.Color]::FromArgb(230, 20, 20, 24)) ([System.Drawing.Color]::White) 10 200
         } catch { }
     })
@@ -4844,9 +4956,15 @@ function Build-Page-welcome($p) {
 
 function Build-Page-connect($p) {
     $H = $Script:Hub
-    $y = Add-Hero $p "Connect Everhour" "Copy your personal API token from Everhour and paste it here."
+    $setup = ($H.Mode -eq "setup")
+    $y = Add-Hero $p "Connect Everhour" $(if ($setup) { "Everhour opens in your browser, on the page with your API Token. Copy it there and this window does the rest." }
+                                          else { "Open your Everhour profile and copy the API Token there. This window does the rest." })
     [void](Add-HubCtrl $p (New-TutorialStage 24 $y 352 162))
     $y += 172
+    $bo = New-FlatButton -Text $(if ($setup) { "Open the Everhour page again" } else { "Open my Everhour page" }) -X 24 -Y $y -W 352 -H 34
+    $bo.Add_Click({ Open-TokenPage })
+    [void](Add-HubCtrl $p $bo)
+    $y += 42
     $kb = New-TextBox 24 ($y + 2) 256 "" "Paste your API token"
     $kb.UseSystemPasswordChar = $true
     [void](Add-HubCtrl $p $kb)
@@ -4870,19 +4988,62 @@ function Build-Page-connect($p) {
         $who = if ($Script:UserName) { " as $($Script:UserName)" } else { "" }
         $H.KeyStatus.ForeColor = $UI.Good
         $H.KeyStatus.Text = "Connected$who. Paste a new token only if you want to change it."
-    } elseif (-not $RenderPreview) {
-        try {
-            $clip = [System.Windows.Forms.Clipboard]::GetText().Trim()
-            # only something shaped like an Everhour token (hex groups joined by
-            # dashes) - never a random password or another service's key
-            if ($clip -match '^[0-9a-fA-F]{4,}(-[0-9a-fA-F]{4,}){3,}$' -and $clip.Length -le 80) {
-                $kb.Text = $clip
-                $H.KeyStatus.ForeColor = $UI.Good
-                $H.KeyStatus.Text = "Found a token on your clipboard - press Connect."
-            }
-        } catch { }
+    } else {
+        $H.KeyStatus.Text = "Asked to sign in first? Sign in, then press the button above once more."
+        $clip = if ($RenderPreview) { "" } else { Get-ClipToken }
+        if ($clip) {
+            $kb.Text = $clip
+            $H.KeyStatus.ForeColor = $UI.Good
+            $H.KeyStatus.Text = "Found a token on your clipboard - press Connect."
+        }
     }
+    $H.ClipSeq = Get-ClipSeq
     return "Connect"
+}
+
+# Only something shaped like an Everhour token (hex groups joined by dashes) -
+# never a random password or another service's key.
+function Get-ClipToken {
+    try {
+        $c = [System.Windows.Forms.Clipboard]::GetText().Trim()
+        if ($c.Length -le 80 -and $c -match '^[0-9a-fA-F]{4,}(-[0-9a-fA-F]{4,}){3,}$') { return $c }
+    } catch { }
+    return ""
+}
+# Windows counts every copy; looking at the number doesn't open the clipboard.
+function Get-ClipSeq { if ($Script:HasWinApi) { try { return [EhWin]::GetClipboardSequenceNumber() } catch { } }; return 0 }
+
+# Opens the browser on Everhour's profile page. Someone who isn't signed in
+# gets Everhour's sign-in page and then its home page, so the button stays.
+# In the setup the window steps aside, so it doesn't cover the page.
+function Open-TokenPage {
+    $H = $Script:Hub
+    $H.Opened = $true; $H.OpenAt = $null
+    try { Start-Process $TokenPage -ErrorAction Stop }
+    catch {
+        Write-Log "Browser didn't open: $($_.Exception.Message)"
+        if ($H.KeyStatus) { $H.KeyStatus.ForeColor = $UI.Danger; $H.KeyStatus.Text = "Your browser didn't open. Go to app.everhour.com, click your name (bottom-left), My Profile." }
+        return
+    }
+    if ($H.Mode -eq "setup") {
+        $wa = [System.Windows.Forms.Screen]::FromControl($H.Form).WorkingArea
+        $H.MoveTo = $wa.Right - $H.Form.Width - (Px 16); $H.Aside = $true
+    }
+}
+
+# While the Connect page is open: a token that was just copied goes in by itself.
+function Watch-ForToken {
+    $H = $Script:Hub
+    if ($H.PageName -ne "connect" -or $H.Busy -or $H.Slide -or -not $H.KeyBox -or $H.KeyBox.IsDisposed) { return }
+    if ($H.OpenAt -and $H.Clock.Elapsed.TotalSeconds -ge $H.OpenAt) { Open-TokenPage; return }
+    $n = Get-ClipSeq
+    if ($n -eq $H.ClipSeq) { return }
+    $H.ClipSeq = $n
+    $t = Get-ClipToken
+    if (-not $t) { return }
+    $H.KeyBox.Text = $t
+    $H.Form.Activate()
+    Hub-Connect
 }
 
 function Build-Page-theme($p) {
@@ -5100,8 +5261,8 @@ function Build-Page-focusbreaks($p) {
 # ---------------------------------------------------------------------------
 $Script:TourScenes = @(
     @{ ch = "Get started"; img = "hub-setup-welcome"; r = @(325, 752, 145, 50); t = "Install it"; d = "Unzip the package and double-click Install Everhour Widget. A short setup opens; press Get started." }
-    @{ ch = "Get started"; img = "hub-setup-connect"; r = @(30, 188, 440, 205); t = "Find your API token"; d = "In Everhour: your name (bottom-left), My Profile, Application Access, then copy the API Token." }
-    @{ ch = "Get started"; img = "hub-setup-connect"; r = @(30, 398, 440, 48); t = "Paste and connect"; d = "Paste the token and press Connect. If it's on your clipboard, it fills in by itself." }
+    @{ ch = "Get started"; img = "hub-setup-connect"; r = @(30, 188, 440, 262); t = "Everhour opens by itself"; d = "Your browser opens the page with your API Token. Sign in if asked, scroll to Application Access and copy it." }
+    @{ ch = "Get started"; img = "hub-setup-connect"; r = @(30, 450, 440, 48); t = "It connects by itself"; d = "The copied token goes in here and is checked. You can also paste it and press Connect." }
     @{ ch = "Get started"; img = "hub-setup-theme"; r = @(30, 160, 440, 190); t = "Make it yours"; d = "Theme, shape, font, work hours, breaks and target. With a company package these are already set." }
     @{ ch = "Get started"; img = "hub-setup-finish"; r = @(30, 318, 440, 66); t = "Start tracking"; d = "Press Start tracking. From now on the widget starts with Windows by itself." }
     @{ ch = "The widget"; img = "large-running"; r = @(358, 63, 42, 42); t = "Start and stop"; d = "The round button starts or stops the timer. When nothing runs, it resumes your last task." }
@@ -5501,7 +5662,7 @@ function Show-Hub([string]$Mode = "settings", [string]$Page = "") {
     $H = @{ Mode = $Mode; Stack = (New-Object System.Collections.ArrayList); Clock = [Diagnostics.Stopwatch]::StartNew()
             Wheels = @(); Stages = @(); HadKey = -not [string]::IsNullOrWhiteSpace((Get-ApiKey)); KeyOk = $false; Busy = $false
             Done = $false; RunSetup = $false; Current = $null; Old = $null; Slide = $null; PageName = "" }
-    if ($RenderPreview) { $H.HadKey = $true }
+    if ($RenderPreview) { $H.HadKey = -not $setup }
     $Script:Hub = $H
 
     $W = $Script:HubW; $Hh = 660
@@ -5524,7 +5685,7 @@ function Show-Hub([string]$Mode = "settings", [string]$Page = "") {
         $fy = [Math]::Max($wa.Top, [Math]::Min($form.Top, $wa.Bottom - $fh))
     }
     $f.Location = New-Object System.Drawing.Point($fx, $fy)
-    $H.Form = $f
+    $H.Form = $f; $H.HomeX = $fx
 
     # header: back, title, close
     # header in the widget's style: theme gradient with a strip of edge-light dots
@@ -5650,7 +5811,11 @@ function Hub-Go([string]$page, [int]$dir = 1, [switch]$NoAnim, [switch]$Push) {
         $H.Slide = @{ Old = $H.Current; New = $p; Dir = $dir; T0 = $H.Clock.Elapsed.TotalSeconds }
         $H.Current = $p
     }
-    if ($page -eq "connect" -and $H.KeyBox) { $H.KeyBox.Focus() | Out-Null }
+    if ($page -eq "connect" -and $H.KeyBox) {
+        $H.KeyBox.Focus() | Out-Null
+        # first time here: open Everhour's page for them, once the page is in place
+        if ($H.Mode -eq "setup" -and -not $H.Opened -and -not $H.HadKey -and -not $H.KeyOk -and -not $H.KeyBox.Text -and -not $RenderPreview) { $H.OpenAt = $H.Clock.Elapsed.TotalSeconds + 1.2 }
+    } elseif ($H.Aside) { $H.Aside = $false; $H.MoveTo = $H.HomeX }
 }
 
 function Finish-Slide {
@@ -5686,6 +5851,13 @@ function Hub-Tick {
     }
     Tour-Tick
     $H.Frame++
+    if ($H.Frame % 30 -eq 0) { Watch-ForToken }
+    if ($Script:DlgDrag) { $H.MoveTo = $null; $H.Aside = $false }      # they put it where they want it
+    elseif ($null -ne $H.MoveTo) {
+        $d = $H.MoveTo - $H.Form.Left
+        if ([Math]::Abs($d) -lt 3) { $H.Form.Left = $H.MoveTo; $H.MoveTo = $null }
+        else { $H.Form.Left += [int]($d * 0.2 + [Math]::Sign($d)) }
+    }
     if ($H.Frame % 3 -eq 0) { foreach ($st in $H.Stages) { if (-not $st.IsDisposed -and $st.Visible) { $st.Invalidate() } } }
 }
 
@@ -6127,6 +6299,7 @@ function Draw-SceneToken($g, [double]$t) {
     $W = 512; $H = 236
     $t = $t % 7.2
     Fill-Round $g (ToColor "#1A1A1C") 0 0 $W $H 12
+    $view = $g.Save()      # the stage draws this shrunk: keep its scale for what follows
     $g.SetClip((New-Object System.Drawing.RectangleF(0, 0, $W, $H)))
     $scroll = (Seg $t 0.7 2.4) * 250
     $g.TranslateTransform(0, [single](-$scroll))
@@ -6148,8 +6321,7 @@ function Draw-SceneToken($g, [double]$t) {
     $g.DrawRectangle($ip, 335, 375, 11, 13); $g.DrawRectangle($ip, 339, 379, 11, 13); $ip.Dispose()
     Draw-Text $g "Reset Token" (Get-SceneFont 12) (ToColor "#CFCFCF") 372 366 120 36 "Left"
     for ($i = 0; $i -lt 3; $i++) { Fill-Round $g (ToColor "#262629") 24 (430 + $i * 34) 380 22 6 }
-    $g.ResetTransform()
-    $g.ResetClip()
+    $g.Restore($view)
     # scrollbar
     Fill-Round $g (ToColor "#2A2A2D") ($W - 10) 8 4 ($H - 16) 2
     Fill-Round $g (ToColor "#5A5A60") ($W - 10) (8 + ($scroll / 250) * ($H - 16 - 70)) 4 70 2
@@ -6172,41 +6344,30 @@ function Draw-SceneToken($g, [double]$t) {
     if ($t -gt 6.7) { $fb = New-Object System.Drawing.SolidBrush((A (ToColor "#17171B") ([int](255 * (Seg $t 6.7 7.2))))); $g.FillRectangle($fb, 0, 0, $W, $H); $fb.Dispose() }
 }
 
-# Scene 3: Ctrl+V into the box, Connect, connected.
+# Scene 3: the copied token lands in the box by itself and is checked.
 function Draw-ScenePaste($g, [double]$t) {
     $W = 512; $H = 236
     $t = $t % 5.6
     Fill-Round $g (ToColor "#1A1A1C") 0 0 $W $H 12
     Draw-Text $g "API token" (Get-SceneFont 11) (ToColor "#9A9A9A") 24 40 200 18 "Left"
-    $focus = Seg $t 0.2 0.5
+    $land = Seg $t 0.9 1.3
     Fill-Round $g (ToColor "#222228") 24 62 464 40 6
-    $bp = New-Object System.Drawing.Pen((Mix (ToColor "#33333B") $UI.Accent $focus), 1.5)
+    $bp = New-Object System.Drawing.Pen((Mix (ToColor "#33333B") $UI.Accent $land), 1.5)
     $pp = New-RoundPath 24 62 464 40 6; $g.DrawPath($bp, $pp); $pp.Dispose(); $bp.Dispose()
-    $press = if ($t -gt 0.9 -and $t -lt 1.3) { 1 } else { 0 }
-    $keys = @(@{ T = "Ctrl"; X = 196; W = 60 }, @{ T = "V"; X = 266; W = 44 })
-    foreach ($k in $keys) {
-        $ky = 128 + 3 * $press
-        Fill-Round $g (ToColor "#0E0E11") $k.X (128 + 4) $k.W 38 7
-        Fill-Round $g $(if ($press) { $UI.Accent } else { ToColor "#2C2C34" }) $k.X $ky $k.W 38 7
-        Draw-Text $g $k.T (Get-SceneFont 13 -Bold) ([System.Drawing.Color]::White) $k.X $ky $k.W 38 "Center"
+    if ($t -lt 1.25) {
+        # the copied token flies in from Everhour's page
+        $p = Seg $t 0.2 1.2
+        Draw-Pill $g ([string]([char]0x2022) * 12) $UI.Good ([System.Drawing.Color]::Black) ([single](Lerp 380 40 $p)) ([single](Lerp 4 70 $p)) ([Math]::Min(1, $t * 6))
+    } else {
+        $dots = [int][Math]::Min(26, 10 + ($t - 1.25) * 70)
+        Draw-Text $g ([string]([char]0x2022) * $dots) (Get-SceneFont 14) (ToColor "#E8E8ED") 36 62 440 40 "Left"
     }
-    Draw-Text $g "+" (Get-SceneFont 14 -Bold) (ToColor "#8B8B96") 256 128 10 38 "Center"
-    $dots = [int][Math]::Min(26, [Math]::Max(0, ($t - 1.25) * 70))
-    if ($dots -gt 0) { Draw-Text $g ([string]([char]0x2022) * $dots) (Get-SceneFont 14) (ToColor "#E8E8ED") 36 62 440 40 "Left" }
-    elseif ($t -lt 1.25 -and ([int]($t * 3) % 2 -eq 0)) {
-        $cp = New-Object System.Drawing.Pen((ToColor "#E8E8ED"), 1.5); $g.DrawLine($cp, 37, 72, 37, 92); $cp.Dispose()
+    if ($t -gt 1.5 -and $t -lt 2.6) { Draw-Text $g "Checking with Everhour..." (Get-SceneFont 12.5) (ToColor "#9A9A9A") 26 118 300 30 "Left" }
+    if ($t -ge 2.6) {
+        $ap = [int](255 * (Seg $t 2.6 2.9))
+        Draw-Check $g (A $UI.Good $ap) 26 126 14
+        Draw-Text $g "Connected - you're good to go" (Get-SceneFont 12.5 -Bold) (A $UI.Good $ap) 48 116 300 34 "Left"
     }
-    $pressC = if ($t -gt 2.5 -and $t -lt 2.8) { $UI.AccentH } else { $UI.Accent }
-    Fill-Round $g $pressC 380 186 108 34 7
-    Draw-Text $g "Connect" (Get-SceneFont 12.5 -Bold) ([System.Drawing.Color]::White) 380 186 108 34 "Center"
-    if ($t -gt 2.9) {
-        $ap = [int](255 * (Seg $t 2.9 3.2))
-        Draw-Check $g (A $UI.Good $ap) 26 196 14
-        Draw-Text $g "Connected - you're good to go" (Get-SceneFont 12.5 -Bold) (A $UI.Good $ap) 48 186 300 34 "Left"
-    }
-    $p = Seg $t 1.6 2.4
-    Draw-Cursor $g (Lerp 330 432 $p) (Lerp 150 203 $p)
-    Draw-Ripple $g 432 203 (($t - 2.55) / 0.45)
     if ($t -gt 5.1) { $fb = New-Object System.Drawing.SolidBrush((A (ToColor "#17171B") ([int](255 * (Seg $t 5.1 5.6))))); $g.FillRectangle($fb, 0, 0, $W, $H); $fb.Dispose() }
 }
 
@@ -6634,6 +6795,7 @@ $uiTimer = New-Object System.Windows.Forms.Timer
 $uiTimer.Interval = 1000
 $uiTimer.Add_Tick({
     $now = Get-Date
+    Set-Doing "the once-a-second check"
 
     if (($now - $Script:LastPollReq).TotalSeconds -ge (Get-PollInterval)) { Request-Poll }
 
@@ -6691,6 +6853,7 @@ $uiTimer.Add_Tick({
         Update-ModeAndPalette
         if (-not $Script:Dragging) { Render }
     }
+    Set-Doing "after the once-a-second check"
 })
 
 # Win+D / Show desktop: the desktop comes in front of every normal window,
@@ -6758,6 +6921,7 @@ $form.Add_Shown({
     $deskTimer.Start()
     if (-not $RenderPreview) { Clear-OldUpdateTemp }
     Update-AnimTimer
+    if ($Script:HasWinApi -and -not $RenderPreview) { [EhPulse]::Start($ConhostExe, (Get-LaunchArgs $ScriptPath), $env:USERPROFILE, $LogPath, (Join-Path $ConfigDir "restarts.txt")) }
     # First run (or first run of a new version): the setup questions. They
     # open just after the widget appears, so every answer shows on it live.
     if (-not $Script:Cfg.OnboardingDone -or [string]::IsNullOrWhiteSpace((Get-ApiKey))) {
@@ -6773,6 +6937,7 @@ $form.Add_Shown({
 })
 
 $form.Add_FormClosing({
+    if ($Script:HasWinApi) { [EhPulse]::Stop() }
     Report-Start -Closing      # closed by hand soon after an update isn't a failed update
     $uiTimer.Stop(); $secTimer.Stop(); $deskTimer.Stop(); $animTimer.Stop(); $Script:JobTimer.Stop()
     try { if ($Script:Hot) { $Script:Hot.Dispose() } } catch { }

@@ -16,8 +16,7 @@ function Play-Sound([string]$name) {
             $def = $Script:SoundDefs[$name]
             $Script:SoundCache[$name] = [EhWin]::Tone([double[]]$def[0], [double]$def[1], 0.22)
         }
-        $Script:Player = New-Object System.Media.SoundPlayer((New-Object System.IO.MemoryStream(, $Script:SoundCache[$name])))
-        $Script:Player.Play()
+        [EhSound]::Play($Script:SoundCache[$name])
     } catch { }
 }
 
