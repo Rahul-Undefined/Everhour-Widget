@@ -111,7 +111,7 @@ Windows **Settings → Apps → Installed apps → Everhour Widget → Uninstall
 
 ### Set it up for a team
 
-Run **`Make Team Package.bat`**. A window asks once for the company's answers — work hours and days, which task names are breaks, which tasks a screen lock must leave alone, break allowance, daily target and look — and writes `Share\Everhour Widget.zip`. Whoever installs from it only pastes their own API token; everything else is filled in and can still be changed in Settings. Someone who already has the widget keeps every setting they changed themselves.
+Run **`Make Team Package.bat`**. A window asks once for the company's answers — work hours and days, the name of the break task, which tasks a screen lock must leave alone, break allowance, daily target and look — and writes `Share\Everhour Widget.zip`. Whoever installs from it only pastes their own API token; everything else is filled in and can still be changed in Settings. Someone who already has the widget keeps every setting they changed themselves.
 
 **`Build Share Folder.bat`** makes the same zip without company answers. Your token and settings are never included in either.
 
