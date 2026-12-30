@@ -122,6 +122,25 @@ if ($RenderPreview) {
     $Script:ClockState = "in"; $Script:ClockOutAt = $null; $Script:ClockInAt = (Get-Date).AddMinutes(-4); $Script:StoppedSince = (Get-Date).AddHours(-15)
     Save-Preview "large-clockedin-stopped"
     Set-Run "ev:1" "Q4 dashboard redesign" 4935 6120; Save-Preview "large-clockedin-running"
+    Set-Run "ev:5" "Internal meeting" 1260 1260; Save-Preview "large-meeting"
+    # the window that says no timer is running
+    $Script:IsRunning = $false; $Script:TaskId = ""; $Script:LastRunAt = (Get-Date).AddMinutes(-10)
+    $Script:ClockInAt = (Get-Date).AddHours(-3); $Script:StoppedSince = (Get-Date).AddMinutes(-10).AddSeconds(-5)
+    Show-Nudge "timer"
+    [System.Windows.Forms.Application]::DoEvents()
+    $nf = $Script:NudgeForm; $pad = Px 24
+    $nb = New-Object System.Drawing.Bitmap($nf.Width, $nf.Height)
+    $nf.DrawToBitmap($nb, (New-Object System.Drawing.Rectangle(0, 0, $nf.Width, $nf.Height)))
+    Close-Nudge
+    $canvas = New-Object System.Drawing.Bitmap(($nb.Width + 2 * $pad), ($nb.Height + 2 * $pad))
+    $cg = Start-Paint @{ Graphics = [System.Drawing.Graphics]::FromImage($canvas) }
+    $lg = New-Object System.Drawing.Drawing2D.LinearGradientBrush((New-Object System.Drawing.Rectangle(-1, -1, ($canvas.Width + 2), ($canvas.Height + 2))), (ToColor "#6E9A3C"), (ToColor "#2E4A22"), 60)
+    $cg.FillRectangle($lg, 0, 0, $canvas.Width, $canvas.Height); $lg.Dispose()
+    $tb = New-Object System.Drawing.TextureBrush($nb); $tb.TranslateTransform($pad, $pad)
+    $rp = New-RoundPath $pad $pad ($nb.Width - 1) ($nb.Height - 1) (Px 9)
+    $cg.FillPath($tb, $rp); $rp.Dispose(); $tb.Dispose(); $cg.Dispose()
+    $canvas.Save((Join-Path $RenderPreview "reminder.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+    $canvas.Dispose(); $nb.Dispose()
     $Script:IsRunning = $false; $Script:TaskId = ""; $Script:ClockState = ""; $Script:ClockUsed = $false
     # the quick-control pill (comment, eye) in every shape, mode and a few themes
     $keep = @{}; foreach ($k in $Script:Themes["Graphite"].Keys) { $keep[$k] = $Script:Cfg[$k] }

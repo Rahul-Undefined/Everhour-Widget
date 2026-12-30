@@ -1,4 +1,4 @@
-EVERHOUR DESKTOP WIDGET  (v9.9)
+EVERHOUR DESKTOP WIDGET  (v9.10)
 ===============================
 
 Shows the Everhour task you are tracking, live, on your desktop.
@@ -80,11 +80,12 @@ CLOCK IN AND CLOCK OUT  (Everhour timecards)
   Screen locked         lock the screen (Win+L) while clocked in and working:
                         the timer switches to your break task with the note
                         "Screen inactive", and your task resumes on unlock.
-                        Not for meetings, calls, training, client or site
-                        visits and other offline work (the task name or note
-                        says so), nor while a call is using the microphone.
-                        Edit those words: Settings -> Focus and breaks -> Breaks.
-                        Settings -> Focus and breaks to turn it off.
+                        Only internal meetings keep running (tasks named
+                        "Internal meeting"). Client meetings, calls and
+                        training become a break. Always on, for everyone.
+  No timer running      after 5 minutes, and every 5 minutes after that, a
+                        small window asks you to start one, until you do or
+                        clock out. Always on, for everyone.
 
 
 SHAPES AND AUTO-HIDE
@@ -105,7 +106,7 @@ Right-click -> Settings. Everything saves the moment you change it:
   - Widget: always on top, hide from screen sharing, auto-hide, seconds,
     progress bar, ask before switching, clock in / out, start with Windows
   - Focus: animations, edge lights, red when stopped, breaks
-  - Work hours (scroll wheels), work days and reminders
+  - Work hours (scroll wheels) and work days
   - Advanced: daily target, refresh speed, auto-collapse, keyboard shortcut
   - Account: change token, test connection, setup guide, log folder
 

@@ -48,7 +48,8 @@ $uiTimer.Add_Tick({
     }
 
     Check-ScreenLock
-    if ($Script:Cfg.BreakOnLock -and -not $Script:Cfg.BreakTaskId -and ($now - $Script:StartedAt).TotalSeconds -gt 15) { Find-BreakTask }
+    if (-not $Script:Cfg.BreakTaskId -and ($now - $Script:StartedAt).TotalSeconds -gt 15) { Find-BreakTask }
+    Check-IdleNudge
     Check-Focus
     if (($now - $Script:StartedAt).TotalSeconds -gt 20) { Ensure-Assets }
     Report-Start

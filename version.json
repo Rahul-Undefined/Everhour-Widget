@@ -1,4 +1,4 @@
 {
-    "version":  "9.9",
-    "notes":  "Only the task named Break Time is a break, time is never added twice, and updates have a new page with a Download button."
+    "version":  "9.10",
+    "notes":  "Locking always starts a break, except in internal meetings. No timer running: a reminder every 5 minutes."
 }

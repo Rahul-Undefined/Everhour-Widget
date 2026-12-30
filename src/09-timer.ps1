@@ -106,7 +106,6 @@ function On-Poll($m) {
     }
     if ($m["clock"]) { On-Clock $m["clock"] }
     if ($Script:PollAgain) { $Script:PollAgain = $false; Request-Poll -Force }
-    Check-IdleNudge
     Render
 }
 

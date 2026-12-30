@@ -101,6 +101,21 @@ function New-HubToggle([string]$label, [string]$key, [int]$x, [int]$y, [int]$w =
     return $p
 }
 
+# Something that is the same for everyone: says so where the switch would be.
+function New-FixedRow([string]$label, [string]$sub, [string]$state, [int]$x, [int]$y, [int]$w = 352) {
+    $p = New-PaintPanel $x $y $w 48
+    $p.Tag = @{ Text = $label; Sub = $sub; State = $state }
+    $p.Add_Paint({
+        param($s, $e)
+        $g = Start-Paint $e
+        $sw = [System.Windows.Forms.TextRenderer]::MeasureText($s.Tag.State, $FontUIBold).Width + (Px 4)
+        Draw-UiText $g $s.Tag.State $FontUIBold $UI.Muted (New-Object System.Drawing.Rectangle(($s.Width - $sw), 0, $sw, $s.Height)) "Right"
+        Draw-UiText $g $s.Tag.Text $FontUI $UI.Text (New-Object System.Drawing.Rectangle(0, (Px 3), ($s.Width - $sw - (Px 8)), (Px 22)))
+        Draw-UiText $g $s.Tag.Sub $FontSmall $UI.Muted (New-Object System.Drawing.Rectangle(0, (Px 24), ($s.Width - $sw - (Px 8)), (Px 20)))
+    })
+    return $p
+}
+
 # Pill chips. $Get returns the current value; $Set receives the picked value.
 # -Unit adds a "Custom" chip that turns into a small number box.
 function New-Chips($opts, [int]$x, [int]$y, [int]$w, [scriptblock]$Get, [scriptblock]$Set, [string]$Unit = "", [switch]$Multi) {
@@ -471,7 +486,7 @@ function Add-Hero($p, [string]$title, [string]$sub, [int]$y = 4) {
 function Build-Page-welcome($p) {
     $y = if ($Script:Team) {
         $tn = if ($Script:Team.Name) { $Script:Team.Name } else { "your team" }
-        Add-Hero $p "Your Everhour widget, ready for $tn" "Work hours, breaks and meetings are already set. You only connect your own Everhour account."
+        Add-Hero $p "Your Everhour widget, ready for $tn" "Work hours and breaks are already set. You only connect your own Everhour account."
     } else { Add-Hero $p "Let's set up your Everhour widget" "A few quick questions - each answer saves on its own, and you can change anything later." }
     [void](Add-HubCtrl $p (New-PreviewStage 24 $y 352 210 @("work", "break", "overbreak", "stopped")))
     $y += 222
@@ -644,9 +659,7 @@ function Build-Page-workday($p) {
         Set-Cfg "WorkDays" ((@($order | Where-Object { @($v) -contains $_ })) -join ",")
     } -Multi)
     $y = Below $ch 18
-    [void](Add-HubCtrl $p (New-HubToggle "Remind me when no timer is running" "IdleNudge" 24 $y))
-    $y += 40
-    [void](Add-HubCtrl $p (New-Chips @(@{ L = "5 min"; V = 5 }, @{ L = "10 min"; V = 10 }, @{ L = "15 min"; V = 15 }) 24 $y 352 { [int]$Script:Cfg.IdleNudgeMinutes } { param($v) Set-Cfg "IdleNudgeMinutes" ([int][Math]::Max(1, [Math]::Min(240, $v))) } "min"))
+    [void](Add-HubCtrl $p (New-FixedRow "Reminder when no timer is running" "Until you start a timer or clock out" "Every $($Script:NudgeMinutes) min" 24 $y))
     return "Work hours"
 }
 
@@ -659,22 +672,9 @@ function Update-WorkHoursFromWheels {
 }
 
 function Build-Page-breaks($p) {
-    $y = Add-Hero $p "Breaks" "Time on this task counts as your break. Past your daily allowance, the widget turns red."
-    [void](Add-HubCtrl $p (New-Caps "Break task (exact name)" 24 $y)); $y += 22
-    $tb = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "Break Time"
-    $tb.Add_Leave({
-        if (-not $this.Text.Trim()) { $this.Text = "Break Time" }
-        $Script:Cfg.BreakKeywords = $this.Text.Trim(); Repair-BreakTask; Save-Config; Apply-Theme
-    })
-    $tb.Add_TextChanged({ $Script:Cfg.BreakKeywords = $this.Text.Trim() })
-    [void](Add-HubCtrl $p $tb)
-    $y += 40
-    [void](Add-HubCtrl $p (New-Caps "Screen lock never breaks tasks with" 24 $y)); $y += 22
-    $tk = New-TextBox 24 $y 352 ([string]$Script:Cfg.LockKeepWords) "meeting, call, training"
-    $tk.Add_Leave({ $Script:Cfg.LockKeepWords = $this.Text.Trim(); Save-Config })
-    $tk.Add_TextChanged({ $Script:Cfg.LockKeepWords = $this.Text.Trim() })
-    [void](Add-HubCtrl $p $tk)
-    $y += 40
+    $bt = ([string]$Script:Cfg.BreakKeywords -split ",")[0].Trim()
+    $y = Add-Hero $p "Breaks" "Time on the task '$bt' counts as your break. Past your daily allowance, the widget turns red."
+    [void](Add-HubCtrl $p (New-FixedRow "Break when the screen locks" "Only internal meetings keep running" "Always on" 24 $y)); $y += 58
     [void](Add-HubCtrl $p (New-Caps "Daily break allowance" 24 $y)); $y += 22
     $ch = Add-HubCtrl $p (New-Chips @(@{ L = "30 min"; V = 30 }, @{ L = "45 min"; V = 45 }, @{ L = "1 hour"; V = 60 }, @{ L = "90 min"; V = 90 }) 24 $y 352 { [int]$Script:Cfg.BreakLimitMinutes } { param($v) Set-Cfg "BreakLimitMinutes" ([int][Math]::Min(600, $v)) } "min")
     $y = Below $ch
@@ -783,7 +783,7 @@ function Build-Page-focusbreaks($p) {
     foreach ($t in @(@("Smooth animations", "Animations"), @("Edge lights", "EdgeLights"), @("Turn red when no timer runs", "RedWhenStopped"))) {
         [void](Add-HubCtrl $p (New-HubToggle $t[0] $t[1] 24 $y)); $y += 40
     }
-    [void](Add-HubCtrl $p (New-HubToggle "Break when the screen locks" "BreakOnLock" 24 $y 352 "Not during meetings or calls; resumes on unlock")); $y += 54
+    [void](Add-HubCtrl $p (New-FixedRow "Break when the screen locks" "Only internal meetings keep running" "Always on" 24 $y)); $y += 54
     $y += 8
     [void](Add-HubCtrl $p (New-NavRow "Focus sessions" { "{0} min  |  {1} min break" -f $Script:Cfg.FocusMinutes, $Script:Cfg.FocusBreakMinutes } "focus" 24 $y)); $y += 52
     [void](Add-HubCtrl $p (New-NavRow "Breaks" { "{0} min a day" -f $Script:Cfg.BreakLimitMinutes } "breaks" 24 $y)); $y += 52
@@ -818,8 +818,9 @@ $Script:TourScenes = @(
     @{ ch = "Colours"; img = "large-break"; r = @(44, 44, 377, 566); t = "On a break"; d = "Teal with a steaming cup. The bar shows how much of today's break allowance you've used." }
     @{ ch = "Colours"; img = "large-overbreak"; r = @(44, 44, 377, 566); t = "Break over the limit"; d = "Red-orange with chasing lights and an alert. Time to get back." }
     @{ ch = "Colours"; img = "large-stopped"; r = @(57, 112, 300, 62); t = "No timer running"; d = "The widget turns red and counts how long the timer has been off." }
-    @{ ch = "Screen lock"; img = "hub-settings-focusbreaks"; r = @(28, 232, 446, 58); t = "Lock the screen = break"; d = "Lock the PC while you work and the break timer starts by itself. Unlock, and your task carries on." }
-    @{ ch = "Screen lock"; img = "large-running"; r = @(57, 295, 350, 32); t = "Meetings keep running"; d = "Tasks with words like meeting, call or training are left alone, and so is any live Teams or Zoom call." }
+    @{ ch = "Screen lock"; img = "hub-settings-focusbreaks"; r = @(28, 232, 446, 58); t = "Lock the screen = break"; d = "Press Win + L while you work and your break starts by itself. Unlock, and your task carries on. This is always on." }
+    @{ ch = "Screen lock"; img = "large-meeting"; r = @(57, 112, 270, 62); t = "Only internal meetings keep running"; d = "On a task named Internal meeting, a lock changes nothing. Client meetings, calls and training become a break." }
+    @{ ch = "Reminder"; img = "reminder"; r = $null; t = "No timer running?"; d = "After five minutes without a timer, and every five minutes after that, this small window asks you to start one." }
     @{ ch = "Focus"; img = "large-focus"; r = @(57, 66, 190, 34); t = "Focus sessions"; d = "Right-click, Focus, 25 or 50 min. The lights count down, then a chime and a break." }
     @{ ch = "Privacy"; img = "large-privacy"; r = @(314, 70, 32, 28); t = "Hide names and times"; d = "Click the eye and everything turns into dots. Also hidden from screen sharing." }
     @{ ch = "Shapes"; img = "square-running"; r = $null; t = "Square"; d = "A compact square. Click it to open the lists." }
@@ -827,7 +828,7 @@ $Script:TourScenes = @(
     @{ ch = "Shapes"; img = "peek-stopped"; r = $null; t = "Auto-hide"; d = "The widget slides into the screen edge; this strip keeps showing the status. Hover it to bring it back." }
     @{ ch = "Settings"; img = "hub-settings-home"; r = @(30, 240, 440, 520); t = "Settings"; d = "Short pages; every change saves and shows on the widget at once." }
     @{ ch = "Settings"; img = "hub-settings-appearance"; r = @(30, 100, 440, 155); t = "Appearance"; d = "Six themes, three shapes, twelve fonts, text size and background." }
-    @{ ch = "Settings"; img = "hub-settings-workday"; r = @(30, 190, 440, 190); t = "Work hours"; d = "Scroll the wheels to set your hours, then pick your days and reminders." }
+    @{ ch = "Settings"; img = "hub-settings-workday"; r = @(30, 190, 440, 190); t = "Work hours"; d = "Scroll the wheels to set your hours, then pick your work days." }
     @{ ch = "Updates"; img = "large-update-pill"; r = @(76, 68, 124, 30); t = "Always up to date"; d = "New versions install themselves. If you turned that off, click the Update pill." }
 )
 foreach ($sc in $Script:TourScenes) { $sc.Ms = [Math]::Max(5200, [Math]::Min(9500, 3200 + $sc.d.Length * 38)) }

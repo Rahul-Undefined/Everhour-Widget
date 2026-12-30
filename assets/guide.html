@@ -211,8 +211,9 @@ kbd { font-family: var(--mono); }
     {"ch":"Colours","img":"tour/large-break.png","r":[44,44,377,566],"t":"On a break","d":"Teal with a steaming cup. The bar shows how much of today\u0027s break allowance you\u0027ve used."},
     {"ch":"Colours","img":"tour/large-overbreak.png","r":[44,44,377,566],"t":"Break over the limit","d":"Red-orange with chasing lights and an alert. Time to get back."},
     {"ch":"Colours","img":"tour/large-stopped.png","r":[57,112,300,62],"t":"No timer running","d":"The widget turns red and counts how long the timer has been off."},
-    {"ch":"Screen lock","img":"tour/hub-settings-focusbreaks.png","r":[28,232,446,58],"t":"Lock the screen = break","d":"Lock the PC while you work and the break timer starts by itself. Unlock, and your task carries on."},
-    {"ch":"Screen lock","img":"tour/large-running.png","r":[57,295,350,32],"t":"Meetings keep running","d":"Tasks with words like meeting, call or training are left alone, and so is any live Teams or Zoom call."},
+    {"ch":"Screen lock","img":"tour/hub-settings-focusbreaks.png","r":[28,232,446,58],"t":"Lock the screen = break","d":"Press Win + L while you work and your break starts by itself. Unlock, and your task carries on. This is always on."},
+    {"ch":"Screen lock","img":"tour/large-meeting.png","r":[57,112,270,62],"t":"Only internal meetings keep running","d":"On a task named Internal meeting, a lock changes nothing. Client meetings, calls and training become a break."},
+    {"ch":"Reminder","img":"tour/reminder.png","r":null,"t":"No timer running?","d":"After five minutes without a timer, and every five minutes after that, this small window asks you to start one."},
     {"ch":"Focus","img":"tour/large-focus.png","r":[57,66,190,34],"t":"Focus sessions","d":"Right-click, Focus, 25 or 50 min. The lights count down, then a chime and a break."},
     {"ch":"Privacy","img":"tour/large-privacy.png","r":[314,70,32,28],"t":"Hide names and times","d":"Click the eye and everything turns into dots. Also hidden from screen sharing."},
     {"ch":"Shapes","img":"tour/square-running.png","r":null,"t":"Square","d":"A compact square. Click it to open the lists."},
@@ -220,7 +221,7 @@ kbd { font-family: var(--mono); }
     {"ch":"Shapes","img":"tour/peek-stopped.png","r":null,"t":"Auto-hide","d":"The widget slides into the screen edge; this strip keeps showing the status. Hover it to bring it back."},
     {"ch":"Settings","img":"tour/hub-settings-home.png","r":[30,240,440,520],"t":"Settings","d":"Short pages; every change saves and shows on the widget at once."},
     {"ch":"Settings","img":"tour/hub-settings-appearance.png","r":[30,100,440,155],"t":"Appearance","d":"Six themes, three shapes, twelve fonts, text size and background."},
-    {"ch":"Settings","img":"tour/hub-settings-workday.png","r":[30,190,440,190],"t":"Work hours","d":"Scroll the wheels to set your hours, then pick your days and reminders."},
+    {"ch":"Settings","img":"tour/hub-settings-workday.png","r":[30,190,440,190],"t":"Work hours","d":"Scroll the wheels to set your hours, then pick your work days."},
     {"ch":"Updates","img":"tour/large-update-pill.png","r":[76,68,124,30],"t":"Always up to date","d":"New versions install themselves. If you turned that off, click the Update pill."}
   ];
   S.forEach(function (s) { s.ms = Math.max(5200, Math.min(9500, 3200 + s.d.length * 38)); });

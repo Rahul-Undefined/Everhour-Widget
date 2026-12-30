@@ -41,8 +41,6 @@ $Script:Defaults = [ordered]@{
     Hotkey              = "Ctrl+Alt+E"
     PosX                = $null
     PosY                = $null
-    IdleNudge           = $false
-    IdleNudgeMinutes    = 15
     WorkStart           = "09:30"
     WorkEnd             = "18:30"
     WorkDays            = "Mon,Tue,Wed,Thu,Fri"
@@ -60,12 +58,9 @@ $Script:Defaults = [ordered]@{
     PrivacyMode         = $false  # eye on the widget: hide task names and times
     ClockInOut          = $true   # Everhour timecards: clock in / out from the widget
     StayOnDesktop       = $true   # still showing after Win+D / Show desktop
-    BreakOnLock         = $true   # screen locked while working: break task, back on unlock
     LockBreakState      = $null   # the task to go back to, if the PC restarts during a lock break
     TeamRev             = ""      # which team-settings.json was last taken in...
     TeamValues          = $null   # ...and what it said, to tell your own changes from the team's
-    # work that goes on with the laptop locked or shut: no break for these
-    LockKeepWords       = "meeting, call, sync, standup, stand-up, scrum, huddle, interview, training, workshop, webinar, presentation, demo, discussion, 1:1, one-on-one, client visit, site visit, offline"
 }
 
 $Script:Themes = [ordered]@{
@@ -80,8 +75,8 @@ $Script:Themes = [ordered]@{
 # ---- team settings: a team-settings.json next to the widget (made with "Make
 #      Team Package") carries a company's own defaults. A first run starts from
 #      them; later they only replace values you never changed yourself. ----
-$Script:TeamKeys = @("BreakKeywords", "LockKeepWords", "BreakLimitMinutes", "DailyTargetHours", "WorkStart", "WorkEnd", "WorkDays",
-                     "IdleNudge", "IdleNudgeMinutes", "BreakOnLock", "ClockInOut", "HideFromCapture", "AutoUpdate", "RedWhenStopped",
+$Script:TeamKeys = @("BreakKeywords", "BreakLimitMinutes", "DailyTargetHours", "WorkStart", "WorkEnd", "WorkDays",
+                     "ClockInOut", "HideFromCapture", "AutoUpdate", "RedWhenStopped",
                      "ConfirmSwitch", "Sounds", "Shape", "TextSize", "FontFamily")
 $Script:Team = $null
 function Read-Team {
@@ -119,7 +114,7 @@ function Merge-Team($cfg, $team, [bool]$fresh) {
 function Read-Config {
     $cfg = [ordered]@{}
     foreach ($k in $Script:Defaults.Keys) { $cfg[$k] = $Script:Defaults[$k] }
-    $ver = 8
+    $ver = 9
     # the settings file, or yesterday's copy if a power cut left it unreadable
     $saved = $null
     foreach ($f in @($ConfigPath, "$ConfigPath.bak")) {
@@ -166,9 +161,15 @@ function Read-Config {
         # in a name made "Cost breakdown" a break too.
         $cfg.BreakKeywords = "Break Time"
     }
-    $cfg.ConfigVersion = 8
+    # v9.10: the break on a screen lock, what it leaves alone and the reminder
+    # are the same for everyone. Their old settings are no longer read.
+    $cfg.ConfigVersion = 9
     $Script:Team = Read-Team
     if ($Script:Team) { Merge-Team $cfg $Script:Team ($null -eq $saved) }
+    # the break task has one name for everyone too: a lock can't start a break
+    # on a task it doesn't find
+    $cfg.BreakKeywords = $Script:Defaults.BreakKeywords
+    if ($Script:Team -and ([string]$Script:Team.Values["BreakKeywords"]).Trim()) { $cfg.BreakKeywords = ([string]$Script:Team.Values["BreakKeywords"]).Trim() }
     return $cfg
 }
 
@@ -184,7 +185,6 @@ function Normalize-Config {
     try { $c.TaskFontSize        = [int](Limit $c.TaskFontSize 7 18) }           catch { $c.TaskFontSize = 9 }
     try { $c.CornerRadius        = [int](Limit $c.CornerRadius 0 40) }           catch { $c.CornerRadius = 14 }
     try { $c.AutoCollapseSeconds = [int](Limit $c.AutoCollapseSeconds 0 300) }   catch { $c.AutoCollapseSeconds = 15 }
-    try { $c.IdleNudgeMinutes    = [int](Limit $c.IdleNudgeMinutes 5 240) }      catch { $c.IdleNudgeMinutes = 15 }
     try { $c.DailyTargetHours    = [double](Limit $c.DailyTargetHours 0 24) }    catch { $c.DailyTargetHours = 8 }
     try { $c.BreakLimitMinutes   = [int](Limit $c.BreakLimitMinutes 0 600) }     catch { $c.BreakLimitMinutes = 60 }
     if ($c.Shape -notin @("Wide", "Square", "Large")) { $c.Shape = "Large" }
@@ -194,7 +194,6 @@ function Normalize-Config {
     if ($null -eq $c.WorkDays) { $c.WorkDays = "Mon,Tue,Wed,Thu,Fri" }
     # empty, or the old words (an older team package): the name everyone uses
     if (([string]$c.BreakKeywords).Trim() -in @("", "break, lunch")) { $c.BreakKeywords = "Break Time" }
-    if ($null -eq $c.LockKeepWords) { $c.LockKeepWords = $Script:Defaults.LockKeepWords }
     try { $c.FocusMinutes      = [int](Limit $c.FocusMinutes 5 180) }      catch { $c.FocusMinutes = 25 }
     try { $c.FocusBreakMinutes = [int](Limit $c.FocusBreakMinutes 0 60) }  catch { $c.FocusBreakMinutes = 5 }
     $c.Favorites = @(@($c.Favorites) | Where-Object { $_ -and $_.Id } | Select-Object -First 5 |

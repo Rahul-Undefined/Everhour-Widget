@@ -43,7 +43,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Security
 
-$Script:Version = "9.9"
+$Script:Version = "9.10"
 
 $ConfigDir    = Join-Path $env:APPDATA "EverhourWidget"
 $ConfigPath   = Join-Path $ConfigDir "config.json"
@@ -915,8 +915,6 @@ $Script:Defaults = [ordered]@{
     Hotkey              = "Ctrl+Alt+E"
     PosX                = $null
     PosY                = $null
-    IdleNudge           = $false
-    IdleNudgeMinutes    = 15
     WorkStart           = "09:30"
     WorkEnd             = "18:30"
     WorkDays            = "Mon,Tue,Wed,Thu,Fri"
@@ -934,12 +932,9 @@ $Script:Defaults = [ordered]@{
     PrivacyMode         = $false  # eye on the widget: hide task names and times
     ClockInOut          = $true   # Everhour timecards: clock in / out from the widget
     StayOnDesktop       = $true   # still showing after Win+D / Show desktop
-    BreakOnLock         = $true   # screen locked while working: break task, back on unlock
     LockBreakState      = $null   # the task to go back to, if the PC restarts during a lock break
     TeamRev             = ""      # which team-settings.json was last taken in...
     TeamValues          = $null   # ...and what it said, to tell your own changes from the team's
-    # work that goes on with the laptop locked or shut: no break for these
-    LockKeepWords       = "meeting, call, sync, standup, stand-up, scrum, huddle, interview, training, workshop, webinar, presentation, demo, discussion, 1:1, one-on-one, client visit, site visit, offline"
 }
 
 $Script:Themes = [ordered]@{
@@ -954,8 +949,8 @@ $Script:Themes = [ordered]@{
 # ---- team settings: a team-settings.json next to the widget (made with "Make
 #      Team Package") carries a company's own defaults. A first run starts from
 #      them; later they only replace values you never changed yourself. ----
-$Script:TeamKeys = @("BreakKeywords", "LockKeepWords", "BreakLimitMinutes", "DailyTargetHours", "WorkStart", "WorkEnd", "WorkDays",
-                     "IdleNudge", "IdleNudgeMinutes", "BreakOnLock", "ClockInOut", "HideFromCapture", "AutoUpdate", "RedWhenStopped",
+$Script:TeamKeys = @("BreakKeywords", "BreakLimitMinutes", "DailyTargetHours", "WorkStart", "WorkEnd", "WorkDays",
+                     "ClockInOut", "HideFromCapture", "AutoUpdate", "RedWhenStopped",
                      "ConfirmSwitch", "Sounds", "Shape", "TextSize", "FontFamily")
 $Script:Team = $null
 function Read-Team {
@@ -993,7 +988,7 @@ function Merge-Team($cfg, $team, [bool]$fresh) {
 function Read-Config {
     $cfg = [ordered]@{}
     foreach ($k in $Script:Defaults.Keys) { $cfg[$k] = $Script:Defaults[$k] }
-    $ver = 8
+    $ver = 9
     # the settings file, or yesterday's copy if a power cut left it unreadable
     $saved = $null
     foreach ($f in @($ConfigPath, "$ConfigPath.bak")) {
@@ -1040,9 +1035,15 @@ function Read-Config {
         # in a name made "Cost breakdown" a break too.
         $cfg.BreakKeywords = "Break Time"
     }
-    $cfg.ConfigVersion = 8
+    # v9.10: the break on a screen lock, what it leaves alone and the reminder
+    # are the same for everyone. Their old settings are no longer read.
+    $cfg.ConfigVersion = 9
     $Script:Team = Read-Team
     if ($Script:Team) { Merge-Team $cfg $Script:Team ($null -eq $saved) }
+    # the break task has one name for everyone too: a lock can't start a break
+    # on a task it doesn't find
+    $cfg.BreakKeywords = $Script:Defaults.BreakKeywords
+    if ($Script:Team -and ([string]$Script:Team.Values["BreakKeywords"]).Trim()) { $cfg.BreakKeywords = ([string]$Script:Team.Values["BreakKeywords"]).Trim() }
     return $cfg
 }
 
@@ -1058,7 +1059,6 @@ function Normalize-Config {
     try { $c.TaskFontSize        = [int](Limit $c.TaskFontSize 7 18) }           catch { $c.TaskFontSize = 9 }
     try { $c.CornerRadius        = [int](Limit $c.CornerRadius 0 40) }           catch { $c.CornerRadius = 14 }
     try { $c.AutoCollapseSeconds = [int](Limit $c.AutoCollapseSeconds 0 300) }   catch { $c.AutoCollapseSeconds = 15 }
-    try { $c.IdleNudgeMinutes    = [int](Limit $c.IdleNudgeMinutes 5 240) }      catch { $c.IdleNudgeMinutes = 15 }
     try { $c.DailyTargetHours    = [double](Limit $c.DailyTargetHours 0 24) }    catch { $c.DailyTargetHours = 8 }
     try { $c.BreakLimitMinutes   = [int](Limit $c.BreakLimitMinutes 0 600) }     catch { $c.BreakLimitMinutes = 60 }
     if ($c.Shape -notin @("Wide", "Square", "Large")) { $c.Shape = "Large" }
@@ -1068,7 +1068,6 @@ function Normalize-Config {
     if ($null -eq $c.WorkDays) { $c.WorkDays = "Mon,Tue,Wed,Thu,Fri" }
     # empty, or the old words (an older team package): the name everyone uses
     if (([string]$c.BreakKeywords).Trim() -in @("", "break, lunch")) { $c.BreakKeywords = "Break Time" }
-    if ($null -eq $c.LockKeepWords) { $c.LockKeepWords = $Script:Defaults.LockKeepWords }
     try { $c.FocusMinutes      = [int](Limit $c.FocusMinutes 5 180) }      catch { $c.FocusMinutes = 25 }
     try { $c.FocusBreakMinutes = [int](Limit $c.FocusBreakMinutes 0 60) }  catch { $c.FocusBreakMinutes = 5 }
     $c.Favorites = @(@($c.Favorites) | Where-Object { $_ -and $_.Id } | Select-Object -First 5 |
@@ -1823,7 +1822,6 @@ function On-Poll($m) {
     }
     if ($m["clock"]) { On-Clock $m["clock"] }
     if ($Script:PollAgain) { $Script:PollAgain = $false; Request-Poll -Force }
-    Check-IdleNudge
     Render
 }
 
@@ -2116,7 +2114,7 @@ function Toggle-Clock { if ($Script:ClockState -eq "in") { Clock-Out } else { Cl
 #  break task, so the locked time counts as break. Unlock: back to the task
 #  you were on, with its note. Clocked out, on a break already, or with no
 #  timer running, locking changes nothing. (No timecards on the account:
-#  your work hours decide instead.)
+#  your work hours decide instead.) The same for everyone: no switch.
 # ===========================================================================
 $Script:LockSeqSeen  = 0
 $Script:ScreenLocked = $false
@@ -2164,44 +2162,21 @@ function Find-BreakTask {
     }
 }
 
-# Work that carries on with the screen locked: a meeting, a call, training,
-# a client visit... The task name or its note says so with one of the
-# "keep working" words (whole words, any case).
-function Test-KeepsWorking([string]$text) {
-    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
-    foreach ($w in (([string]$Script:Cfg.LockKeepWords) -split ",")) {
-        $w = $w.Trim()
-        if (-not $w) { continue }
-        # plurals too: meetings, calls, demos
-        if ([regex]::IsMatch($text, '(?<![\p{L}\p{N}])' + [regex]::Escape($w) + '(?:s|es)?(?![\p{L}\p{N}])', 'IgnoreCase')) { return $true }
-    }
-    return $false
-}
-
-# A call is going on: some app (Teams, Zoom, Meet in a browser...) is using
-# the microphone right now. Windows notes it per app; "stop" 0 = still on.
-function Test-MicInUse {
-    try {
-        $root = "HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
-        if (-not (Test-Path $root)) { return $false }
-        foreach ($k in @(Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue)) {
-            $v = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
-            if ($v -and $null -ne $v.LastUsedTimeStart -and $null -ne $v.LastUsedTimeStop -and
-                [long]$v.LastUsedTimeStart -gt 0 -and [long]$v.LastUsedTimeStop -eq 0) { return $true }
-        }
-    } catch { }
-    return $false
+# The only work a lock leaves alone: an internal meeting. The task's name says
+# so - "Internal meeting", "Internal team meeting", "Meeting - internal". Every
+# other meeting, call or training becomes a break like any other task.
+function Test-InternalMeeting([string]$name) {
+    $opt = [Text.RegularExpressions.RegexOptions]"IgnoreCase, CultureInvariant"
+    if ([regex]::IsMatch($name, '(?<![\p{L}\p{N}])(client|customer|vendor|external)s?(?![\p{L}\p{N}])', $opt)) { return $false }
+    return [regex]::IsMatch($name, '(?<![\p{L}\p{N}])(internal((([^\p{L}\p{N}]+[\p{L}\p{N}]+){0,2}[^\p{L}\p{N}]+)|)meetings?(?![\p{L}\p{N}])|meetings?[^\p{L}\p{N}]+internal[^\p{L}\p{N}]*$)', $opt)
 }
 
 # Does locking the screen now mean a break?
 function Test-LockBreaks {
-    if (-not $Script:Cfg.BreakOnLock -or -not $Script:IsRunning -or $Script:LastError -eq "AUTH") { return $false }
+    if (-not $Script:IsRunning -or $Script:LastError -eq "AUTH") { return $false }
     if ($Script:TaskId -eq "none" -or (Test-IsBreak $Script:TaskName)) { return $false }
     if (-not (Test-OnTheClock)) { return $false }
-    if ((Test-KeepsWorking $Script:TaskName) -or (Test-KeepsWorking ([string]$Script:TimerComment))) {
-        Write-Log "Screen locked: timer left running (meeting / offline work)"; return $false
-    }
-    if (Test-MicInUse) { Write-Log "Screen locked: kept on the task (a call is using the microphone)"; return $false }
+    if (Test-InternalMeeting $Script:TaskName) { Write-Log "Screen locked: timer left running (internal meeting)"; return $false }
     return $true
 }
 
@@ -4795,6 +4770,21 @@ function New-HubToggle([string]$label, [string]$key, [int]$x, [int]$y, [int]$w =
     return $p
 }
 
+# Something that is the same for everyone: says so where the switch would be.
+function New-FixedRow([string]$label, [string]$sub, [string]$state, [int]$x, [int]$y, [int]$w = 352) {
+    $p = New-PaintPanel $x $y $w 48
+    $p.Tag = @{ Text = $label; Sub = $sub; State = $state }
+    $p.Add_Paint({
+        param($s, $e)
+        $g = Start-Paint $e
+        $sw = [System.Windows.Forms.TextRenderer]::MeasureText($s.Tag.State, $FontUIBold).Width + (Px 4)
+        Draw-UiText $g $s.Tag.State $FontUIBold $UI.Muted (New-Object System.Drawing.Rectangle(($s.Width - $sw), 0, $sw, $s.Height)) "Right"
+        Draw-UiText $g $s.Tag.Text $FontUI $UI.Text (New-Object System.Drawing.Rectangle(0, (Px 3), ($s.Width - $sw - (Px 8)), (Px 22)))
+        Draw-UiText $g $s.Tag.Sub $FontSmall $UI.Muted (New-Object System.Drawing.Rectangle(0, (Px 24), ($s.Width - $sw - (Px 8)), (Px 20)))
+    })
+    return $p
+}
+
 # Pill chips. $Get returns the current value; $Set receives the picked value.
 # -Unit adds a "Custom" chip that turns into a small number box.
 function New-Chips($opts, [int]$x, [int]$y, [int]$w, [scriptblock]$Get, [scriptblock]$Set, [string]$Unit = "", [switch]$Multi) {
@@ -5165,7 +5155,7 @@ function Add-Hero($p, [string]$title, [string]$sub, [int]$y = 4) {
 function Build-Page-welcome($p) {
     $y = if ($Script:Team) {
         $tn = if ($Script:Team.Name) { $Script:Team.Name } else { "your team" }
-        Add-Hero $p "Your Everhour widget, ready for $tn" "Work hours, breaks and meetings are already set. You only connect your own Everhour account."
+        Add-Hero $p "Your Everhour widget, ready for $tn" "Work hours and breaks are already set. You only connect your own Everhour account."
     } else { Add-Hero $p "Let's set up your Everhour widget" "A few quick questions - each answer saves on its own, and you can change anything later." }
     [void](Add-HubCtrl $p (New-PreviewStage 24 $y 352 210 @("work", "break", "overbreak", "stopped")))
     $y += 222
@@ -5338,9 +5328,7 @@ function Build-Page-workday($p) {
         Set-Cfg "WorkDays" ((@($order | Where-Object { @($v) -contains $_ })) -join ",")
     } -Multi)
     $y = Below $ch 18
-    [void](Add-HubCtrl $p (New-HubToggle "Remind me when no timer is running" "IdleNudge" 24 $y))
-    $y += 40
-    [void](Add-HubCtrl $p (New-Chips @(@{ L = "5 min"; V = 5 }, @{ L = "10 min"; V = 10 }, @{ L = "15 min"; V = 15 }) 24 $y 352 { [int]$Script:Cfg.IdleNudgeMinutes } { param($v) Set-Cfg "IdleNudgeMinutes" ([int][Math]::Max(1, [Math]::Min(240, $v))) } "min"))
+    [void](Add-HubCtrl $p (New-FixedRow "Reminder when no timer is running" "Until you start a timer or clock out" "Every $($Script:NudgeMinutes) min" 24 $y))
     return "Work hours"
 }
 
@@ -5353,22 +5341,9 @@ function Update-WorkHoursFromWheels {
 }
 
 function Build-Page-breaks($p) {
-    $y = Add-Hero $p "Breaks" "Time on this task counts as your break. Past your daily allowance, the widget turns red."
-    [void](Add-HubCtrl $p (New-Caps "Break task (exact name)" 24 $y)); $y += 22
-    $tb = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "Break Time"
-    $tb.Add_Leave({
-        if (-not $this.Text.Trim()) { $this.Text = "Break Time" }
-        $Script:Cfg.BreakKeywords = $this.Text.Trim(); Repair-BreakTask; Save-Config; Apply-Theme
-    })
-    $tb.Add_TextChanged({ $Script:Cfg.BreakKeywords = $this.Text.Trim() })
-    [void](Add-HubCtrl $p $tb)
-    $y += 40
-    [void](Add-HubCtrl $p (New-Caps "Screen lock never breaks tasks with" 24 $y)); $y += 22
-    $tk = New-TextBox 24 $y 352 ([string]$Script:Cfg.LockKeepWords) "meeting, call, training"
-    $tk.Add_Leave({ $Script:Cfg.LockKeepWords = $this.Text.Trim(); Save-Config })
-    $tk.Add_TextChanged({ $Script:Cfg.LockKeepWords = $this.Text.Trim() })
-    [void](Add-HubCtrl $p $tk)
-    $y += 40
+    $bt = ([string]$Script:Cfg.BreakKeywords -split ",")[0].Trim()
+    $y = Add-Hero $p "Breaks" "Time on the task '$bt' counts as your break. Past your daily allowance, the widget turns red."
+    [void](Add-HubCtrl $p (New-FixedRow "Break when the screen locks" "Only internal meetings keep running" "Always on" 24 $y)); $y += 58
     [void](Add-HubCtrl $p (New-Caps "Daily break allowance" 24 $y)); $y += 22
     $ch = Add-HubCtrl $p (New-Chips @(@{ L = "30 min"; V = 30 }, @{ L = "45 min"; V = 45 }, @{ L = "1 hour"; V = 60 }, @{ L = "90 min"; V = 90 }) 24 $y 352 { [int]$Script:Cfg.BreakLimitMinutes } { param($v) Set-Cfg "BreakLimitMinutes" ([int][Math]::Min(600, $v)) } "min")
     $y = Below $ch
@@ -5477,7 +5452,7 @@ function Build-Page-focusbreaks($p) {
     foreach ($t in @(@("Smooth animations", "Animations"), @("Edge lights", "EdgeLights"), @("Turn red when no timer runs", "RedWhenStopped"))) {
         [void](Add-HubCtrl $p (New-HubToggle $t[0] $t[1] 24 $y)); $y += 40
     }
-    [void](Add-HubCtrl $p (New-HubToggle "Break when the screen locks" "BreakOnLock" 24 $y 352 "Not during meetings or calls; resumes on unlock")); $y += 54
+    [void](Add-HubCtrl $p (New-FixedRow "Break when the screen locks" "Only internal meetings keep running" "Always on" 24 $y)); $y += 54
     $y += 8
     [void](Add-HubCtrl $p (New-NavRow "Focus sessions" { "{0} min  |  {1} min break" -f $Script:Cfg.FocusMinutes, $Script:Cfg.FocusBreakMinutes } "focus" 24 $y)); $y += 52
     [void](Add-HubCtrl $p (New-NavRow "Breaks" { "{0} min a day" -f $Script:Cfg.BreakLimitMinutes } "breaks" 24 $y)); $y += 52
@@ -5512,8 +5487,9 @@ $Script:TourScenes = @(
     @{ ch = "Colours"; img = "large-break"; r = @(44, 44, 377, 566); t = "On a break"; d = "Teal with a steaming cup. The bar shows how much of today's break allowance you've used." }
     @{ ch = "Colours"; img = "large-overbreak"; r = @(44, 44, 377, 566); t = "Break over the limit"; d = "Red-orange with chasing lights and an alert. Time to get back." }
     @{ ch = "Colours"; img = "large-stopped"; r = @(57, 112, 300, 62); t = "No timer running"; d = "The widget turns red and counts how long the timer has been off." }
-    @{ ch = "Screen lock"; img = "hub-settings-focusbreaks"; r = @(28, 232, 446, 58); t = "Lock the screen = break"; d = "Lock the PC while you work and the break timer starts by itself. Unlock, and your task carries on." }
-    @{ ch = "Screen lock"; img = "large-running"; r = @(57, 295, 350, 32); t = "Meetings keep running"; d = "Tasks with words like meeting, call or training are left alone, and so is any live Teams or Zoom call." }
+    @{ ch = "Screen lock"; img = "hub-settings-focusbreaks"; r = @(28, 232, 446, 58); t = "Lock the screen = break"; d = "Press Win + L while you work and your break starts by itself. Unlock, and your task carries on. This is always on." }
+    @{ ch = "Screen lock"; img = "large-meeting"; r = @(57, 112, 270, 62); t = "Only internal meetings keep running"; d = "On a task named Internal meeting, a lock changes nothing. Client meetings, calls and training become a break." }
+    @{ ch = "Reminder"; img = "reminder"; r = $null; t = "No timer running?"; d = "After five minutes without a timer, and every five minutes after that, this small window asks you to start one." }
     @{ ch = "Focus"; img = "large-focus"; r = @(57, 66, 190, 34); t = "Focus sessions"; d = "Right-click, Focus, 25 or 50 min. The lights count down, then a chime and a break." }
     @{ ch = "Privacy"; img = "large-privacy"; r = @(314, 70, 32, 28); t = "Hide names and times"; d = "Click the eye and everything turns into dots. Also hidden from screen sharing." }
     @{ ch = "Shapes"; img = "square-running"; r = $null; t = "Square"; d = "A compact square. Click it to open the lists." }
@@ -5521,7 +5497,7 @@ $Script:TourScenes = @(
     @{ ch = "Shapes"; img = "peek-stopped"; r = $null; t = "Auto-hide"; d = "The widget slides into the screen edge; this strip keeps showing the status. Hover it to bring it back." }
     @{ ch = "Settings"; img = "hub-settings-home"; r = @(30, 240, 440, 520); t = "Settings"; d = "Short pages; every change saves and shows on the widget at once." }
     @{ ch = "Settings"; img = "hub-settings-appearance"; r = @(30, 100, 440, 155); t = "Appearance"; d = "Six themes, three shapes, twelve fonts, text size and background." }
-    @{ ch = "Settings"; img = "hub-settings-workday"; r = @(30, 190, 440, 190); t = "Work hours"; d = "Scroll the wheels to set your hours, then pick your days and reminders." }
+    @{ ch = "Settings"; img = "hub-settings-workday"; r = @(30, 190, 440, 190); t = "Work hours"; d = "Scroll the wheels to set your hours, then pick your work days." }
     @{ ch = "Updates"; img = "large-update-pill"; r = @(76, 68, 124, 30); t = "Always up to date"; d = "New versions install themselves. If you turned that off, click the Update pill." }
 )
 foreach ($sc in $Script:TourScenes) { $sc.Ms = [Math]::Max(5200, [Math]::Min(9500, 3200 + $sc.d.Length * 38)) }
@@ -6990,7 +6966,8 @@ $form.Add_MouseUp({
 })
 
 # ===========================================================================
-#  REMINDERS (tray balloon; the tray icon only shows while a balloon is up)
+#  REMINDERS: tray balloons (the tray icon only shows while one is up), and the
+#  window that says no timer is running
 # ===========================================================================
 $notify = New-Object System.Windows.Forms.NotifyIcon
 try {
@@ -7033,25 +7010,151 @@ function Test-WorkTime($now) {
     return ($t -ge $ws -or $t -le $we)    # overnight shift
 }
 
+# ---------------------------------------------------------------------------
+#  NO TIMER RUNNING: a small window in the corner of the screen, five minutes
+#  after the timer stopped and every five minutes after that, until a timer
+#  runs or you clock out. The same for everyone: no switch. A window of its own,
+#  because Windows holds notifications back in Do not disturb. It never takes
+#  the keyboard, and screen sharing doesn't see it.
+# ---------------------------------------------------------------------------
+$Script:NudgeMinutes = 5
+$Script:NudgeForm = $null
+$Script:NudgeLeft = 0          # seconds it still stays, counted while someone is at the PC
+
+# Which reminder fits now: "timer", "clockin" (a work day, and nobody clocked
+# in yet), or "" for none.
+function Get-NudgeKind {
+    if ($Script:IsRunning -or $Script:LastError -or -not $Script:FirstPollDone -or $Script:ScreenLocked) { return "" }
+    if ($Script:ActionBusy -or $Script:ClockBusy -or $Script:LockResume -or $Script:ResumeTry) { return "" }
+    if ($Script:HubOpen -or $Script:PickerOpen -or $Script:Dragging -or $menu.Visible) { return "" }
+    foreach ($o in [System.Windows.Forms.Application]::OpenForms) { if ($o.Modal) { return "" } }
+    if ((Test-ClockOn) -and $Script:ClockUsed -and $Script:ClockState -eq "out") {
+        if ($Script:ClockInAt -or $Script:ClockOutAt -or -not (Test-WorkTime (Get-Date))) { return "" }     # done for the day
+        return "clockin"
+    }
+    if (Test-OnTheClock) { return "timer" }
+    return ""
+}
+
+# Since when nothing is tracked: the timer stopped, you clocked in, or the
+# work day began (nobody counts the evening before).
+function Get-NudgeSince {
+    $s = Get-OffSince
+    if (-not ((Test-ClockOn) -and $Script:ClockState -eq "in")) {
+        $ws = Parse-HHmm $Script:Cfg.WorkStart
+        if ($ws) {
+            $t = (Get-Date).Date.Add($ws)
+            if ($t -gt (Get-Date)) { $t = $t.AddDays(-1) }
+            if ($t -gt $s) { $s = $t }
+        }
+    }
+    return $s
+}
+
+function Get-NudgeText([string]$kind) {
+    $min = [int][Math]::Floor(((Get-Date) - (Get-NudgeSince)).TotalMinutes)
+    $for = if ($min -ge 60) { Format-Short ($min * 60) } elseif ($min -eq 1) { "1 minute" } else { "$min minutes" }
+    if ($kind -eq "clockin") { return "Your work day started $for ago." }
+    if ($min -lt 1) { return "Your time isn't being recorded." }
+    return "Nothing has been tracked for $for."
+}
+
+function Close-Nudge {
+    $f = $Script:NudgeForm
+    if (-not $f) { return }
+    $Script:NudgeForm = $null
+    try { $f.Close(); $f.Dispose() } catch { }
+}
+
+function Show-Nudge([string]$kind) {
+    Close-Nudge
+    $wd = 384; $ht = 148
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = "Everhour reminder"
+    $f.FormBorderStyle = "None"; $f.StartPosition = "Manual"; $f.ShowInTaskbar = $false
+    $f.BackColor = $UI.Bg
+    $w = Px $wd; $h = Px $ht
+    $wa = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position).WorkingArea
+    $x = $wa.Right - $w - (Px 16); $y = $wa.Bottom - $h - (Px 16)
+    $b = $form.Bounds
+    if ($b.IntersectsWith((New-Object System.Drawing.Rectangle($x, $y, $w, $h)))) {
+        # the widget is there: above it, or beside it if there's no room
+        if ($b.Top - $h -ge $wa.Top) { $y = $b.Top - $h } else { $x = [Math]::Max($wa.Left, $b.Left - $w) }
+    }
+    $f.SetBounds($x, $y, $w, $h)
+    $last = [string]$Script:Cfg.LastTaskName
+    $resume = $kind -eq "timer" -and $Script:Cfg.LastTaskId
+    $f.Controls.Add((New-Label $(if ($kind -eq "clockin") { "You haven't clocked in yet" } else { "No timer is running" }) 40 13 296 26 $FontTitle))
+    $t = New-Label (Get-NudgeText $kind) 18 44 348 20 $FontUI $UI.Text
+    $f.Controls.Add($t)
+    $sub = if ($resume -and $last -and -not $Script:Cfg.PrivacyMode) { "Last task: $last" } elseif ($kind -eq "clockin") { "Clock in, then start your task." } else { "Start one, so your time counts." }
+    $l = New-Label $sub 18 65 348 20 $FontUI $UI.Muted
+    $l.AutoEllipsis = $true; $l.UseMnemonic = $false
+    $f.Controls.Add($l)
+    $c = New-Label ([string][char]0x2715) ($wd - 40) 10 28 28 (New-Object System.Drawing.Font("Segoe UI", 9.5)) $UI.Muted
+    $c.TextAlign = "MiddleCenter"; $c.Cursor = "Hand"
+    $c.Add_Click({ Close-Nudge })
+    $f.Controls.Add($c)
+    $btn = @()
+    if ($kind -eq "clockin") {
+        $o = New-FlatButton -Text "Clock in" -X 18 -Y 98 -W 140 -H 34 -Primary; $o.Add_Click({ Close-Nudge; Clock-In }); $btn += $o
+    } else {
+        $bx = 18
+        if ($resume) { $o = New-FlatButton -Text "Resume last task" -X $bx -Y 98 -W 142 -H 34 -Primary; $o.Add_Click({ Close-Nudge; Resume-LastTask }); $btn += $o; $bx += 150 }
+        $o = New-FlatButton -Text "Choose a task" -X $bx -Y 98 -W 112 -H 34 -Primary:(-not $resume); $o.Add_Click({ Close-Nudge; Show-TaskPicker }); $btn += $o; $bx += 120
+        if ((Test-ClockOn) -and $Script:ClockState -eq "in") { $o = New-FlatButton -Text "Clock out" -X $bx -Y 98 -W 78 -H 34 -Ghost; $o.Add_Click({ Close-Nudge; Clock-Out }); $btn += $o }
+    }
+    foreach ($o in $btn) { $o.TabStop = $false; $f.Controls.Add($o) }
+    $f.Tag = @{ Kind = $kind; Text = $t }
+    $f.Add_Paint({
+        param($s, $e)
+        $g = Start-Paint $e
+        Fill-Round $g $UI.Danger (Px 19) (Px 18) (Px 11) (Px 11) ((Px 11) / 2)
+        if (-not $Script:DwmRounded) { $p = New-Object System.Drawing.Pen($UI.Line); $g.DrawRectangle($p, 0, 0, $s.Width - 1, $s.Height - 1); $p.Dispose() }
+    })
+    # On top without taking the keyboard from what you're typing in. Not with
+    # TopMost: set before the window exists, it brings the window to the front.
+    $null = $f.Handle
+    $ex = [EhWin]::GetWindowLong($f.Handle, -20) -bor 0x80 -bor 0x08000000
+    [EhWin]::SetWindowLong($f.Handle, -20, $ex) | Out-Null
+    Set-DwmLook $f; Set-CaptureHidden $f
+    $Script:NudgeForm = $f
+    $Script:NudgeLeft = 45
+    [EhWin]::ShowWindow($f.Handle, 4) | Out-Null       # shown, not activated
+    [EhWin]::SetTopmost($f.Handle, $true)
+}
+
+# Once a second: is a reminder due, or the one on screen no longer needed?
 function Check-IdleNudge {
-    if (-not $Script:Cfg.IdleNudge -or $Script:IsRunning -or $Script:LastError) { return }
-    if ($Script:Mode -eq "clockedout") { return }      # off for the day: no reminders
     try {
+        $kind = Get-NudgeKind
+        $f = $Script:NudgeForm
+        if ($f -and $f.Tag.Kind -ne $kind) { Close-Nudge; $f = $null }
+        if (-not $kind) { return }
         $now = Get-Date
-        if (-not (Test-WorkTime $now)) { return }
-        $idleMin = ($now - $Script:LastRunAt).TotalMinutes
-        if ($idleMin -lt [int]$Script:Cfg.IdleNudgeMinutes) { return }
-        if (($now - $Script:NudgedAt).TotalMinutes -lt [int]$Script:Cfg.IdleNudgeMinutes) { return }
+        if ($f) {
+            $txt = Get-NudgeText $kind
+            if ($f.Tag.Text.Text -ne $txt) { $f.Tag.Text.Text = $txt }
+            # stays while you're away from the PC or pointing at it
+            if (-not $f.Bounds.Contains([System.Windows.Forms.Cursor]::Position) -and [EhWin]::IdleSeconds() -lt 10) { $Script:NudgeLeft-- }
+            if ($Script:NudgeLeft -le 0) { Close-Nudge; $f = $null }
+        }
+        $from = Get-NudgeSince
+        foreach ($d in @($Script:LastRunAt, $Script:NudgedAt)) { if ($d -gt $from) { $from = $d } }
+        if (($now - $from).TotalMinutes -lt $Script:NudgeMinutes) { return }
         $Script:NudgedAt = $now
+        if ($f) { $Script:NudgeLeft = 45; return }       # still there from last time
+        Write-Log "Reminder: no timer running"
         Play-Sound "soft"
-        Show-Balloon "No timer running" "You haven't tracked time for $([int]$idleMin) minutes. Click here to start one." "picker"
-    } catch { }
+        if ($Script:HasWinApi) { Show-Nudge $kind }
+        else { Show-Balloon "No timer running" (Get-NudgeText $kind) "picker" }
+    } catch { Write-Log "Reminder: $($_.Exception.Message)"; $Script:NudgedAt = Get-Date }
 }
 
 # ===========================================================================
 #  TEAM PACKAGE  ("Make Team Package.bat": -BuildTeam)
-#  Asks once for the company's work hours, break and meeting words, allowance
-#  and target, and writes a Share zip with them inside. Starts from this PC's
+#  Asks once for the company's work hours, break task, allowance and target,
+#  and writes a Share zip with them inside. Starts from this PC's
 #  own settings; nothing here is saved back to them, and the API token is
 #  never part of it.
 # ===========================================================================
@@ -7075,8 +7178,6 @@ function Build-Page-team($p) {
     $y = Below $ch
     [void](Add-HubCtrl $p (New-Caps "Break task (exact name in Everhour)" 24 $y)); $y += 22
     $H.TeamBreak = New-TextBox 24 $y 352 ([string]$Script:Cfg.BreakKeywords) "Break Time"; [void](Add-HubCtrl $p $H.TeamBreak); $y += 42
-    [void](Add-HubCtrl $p (New-Caps "Screen lock never breaks tasks with" 24 $y)); $y += 22
-    $H.TeamKeep = New-TextBox 24 $y 352 ([string]$Script:Cfg.LockKeepWords) "meeting, call, training"; [void](Add-HubCtrl $p $H.TeamKeep); $y += 42
     [void](Add-HubCtrl $p (New-Caps "Daily break allowance" 24 $y)); $y += 22
     $ch = Add-HubCtrl $p (New-Chips @(@{ L = "30 min"; V = 30 }, @{ L = "45 min"; V = 45 }, @{ L = "1 hour"; V = 60 }, @{ L = "90 min"; V = 90 }) 24 $y 352 { [int]$Script:Cfg.BreakLimitMinutes } { param($v) $Script:Cfg.BreakLimitMinutes = [int][Math]::Min(600, $v) } "min")
     $y = Below $ch
@@ -7097,8 +7198,8 @@ function Build-Page-team($p) {
 function Get-TeamJson {
     $c = $Script:Cfg
     $set = [ordered]@{}
-    foreach ($k in @("BreakKeywords", "LockKeepWords", "BreakLimitMinutes", "DailyTargetHours", "WorkStart", "WorkEnd", "WorkDays")) { $set[$k] = $c[$k] }
-    foreach ($k in @("BreakOnLock", "ClockInOut", "HideFromCapture", "AutoUpdate")) { $set[$k] = $true }
+    foreach ($k in @("BreakKeywords", "BreakLimitMinutes", "DailyTargetHours", "WorkStart", "WorkEnd", "WorkDays")) { $set[$k] = $c[$k] }
+    foreach ($k in @("ClockInOut", "HideFromCapture", "AutoUpdate")) { $set[$k] = $true }
     if ($Script:TeamDraft.Look -eq "mine") {
         $th = Get-CurrentThemeName
         if ($th -ne "Custom") { $set.Theme = $th }
@@ -7114,7 +7215,7 @@ function Save-TeamPackage {
     if (-not $H.TeamBreak.Text.Trim()) { & $say "Give the break task's name." $UI.Danger; return }
     $Script:TeamDraft.Name = $H.TeamName.Text.Trim()
     $Script:Cfg.WorkStart = $ws; $Script:Cfg.WorkEnd = $we
-    $Script:Cfg.BreakKeywords = $H.TeamBreak.Text.Trim(); $Script:Cfg.LockKeepWords = $H.TeamKeep.Text.Trim()
+    $Script:Cfg.BreakKeywords = $H.TeamBreak.Text.Trim()
     & $say "Making the package..." $UI.Muted
     try {
         $json = Get-TeamJson
@@ -7127,7 +7228,7 @@ function Save-TeamPackage {
 }
 if ($BuildTeam) {
     $Script:TeamDraft = @{ Name = $(if ($Script:Team) { $Script:Team.Name } else { "" }); Look = $(if ($Script:Team -and $Script:Team.AskLook) { "ask" } else { "standard" }) }
-    if ($Script:Team) { foreach ($k in $Script:Team.Values.Keys) { if ($k -in @("BreakKeywords", "LockKeepWords", "BreakLimitMinutes", "DailyTargetHours", "WorkStart", "WorkEnd", "WorkDays")) { $Script:Cfg[$k] = $Script:Team.Values[$k] } } }
+    if ($Script:Team) { foreach ($k in $Script:Team.Values.Keys) { if ($k -in @("BreakKeywords", "BreakLimitMinutes", "DailyTargetHours", "WorkStart", "WorkEnd", "WorkDays")) { $Script:Cfg[$k] = $Script:Team.Values[$k] } } }
     [void](Show-Hub "team" "team")
     exit
 }
@@ -7182,7 +7283,8 @@ $uiTimer.Add_Tick({
     }
 
     Check-ScreenLock
-    if ($Script:Cfg.BreakOnLock -and -not $Script:Cfg.BreakTaskId -and ($now - $Script:StartedAt).TotalSeconds -gt 15) { Find-BreakTask }
+    if (-not $Script:Cfg.BreakTaskId -and ($now - $Script:StartedAt).TotalSeconds -gt 15) { Find-BreakTask }
+    Check-IdleNudge
     Check-Focus
     if (($now - $Script:StartedAt).TotalSeconds -gt 20) { Ensure-Assets }
     Report-Start
@@ -7409,6 +7511,25 @@ if ($RenderPreview) {
     $Script:ClockState = "in"; $Script:ClockOutAt = $null; $Script:ClockInAt = (Get-Date).AddMinutes(-4); $Script:StoppedSince = (Get-Date).AddHours(-15)
     Save-Preview "large-clockedin-stopped"
     Set-Run "ev:1" "Q4 dashboard redesign" 4935 6120; Save-Preview "large-clockedin-running"
+    Set-Run "ev:5" "Internal meeting" 1260 1260; Save-Preview "large-meeting"
+    # the window that says no timer is running
+    $Script:IsRunning = $false; $Script:TaskId = ""; $Script:LastRunAt = (Get-Date).AddMinutes(-10)
+    $Script:ClockInAt = (Get-Date).AddHours(-3); $Script:StoppedSince = (Get-Date).AddMinutes(-10).AddSeconds(-5)
+    Show-Nudge "timer"
+    [System.Windows.Forms.Application]::DoEvents()
+    $nf = $Script:NudgeForm; $pad = Px 24
+    $nb = New-Object System.Drawing.Bitmap($nf.Width, $nf.Height)
+    $nf.DrawToBitmap($nb, (New-Object System.Drawing.Rectangle(0, 0, $nf.Width, $nf.Height)))
+    Close-Nudge
+    $canvas = New-Object System.Drawing.Bitmap(($nb.Width + 2 * $pad), ($nb.Height + 2 * $pad))
+    $cg = Start-Paint @{ Graphics = [System.Drawing.Graphics]::FromImage($canvas) }
+    $lg = New-Object System.Drawing.Drawing2D.LinearGradientBrush((New-Object System.Drawing.Rectangle(-1, -1, ($canvas.Width + 2), ($canvas.Height + 2))), (ToColor "#6E9A3C"), (ToColor "#2E4A22"), 60)
+    $cg.FillRectangle($lg, 0, 0, $canvas.Width, $canvas.Height); $lg.Dispose()
+    $tb = New-Object System.Drawing.TextureBrush($nb); $tb.TranslateTransform($pad, $pad)
+    $rp = New-RoundPath $pad $pad ($nb.Width - 1) ($nb.Height - 1) (Px 9)
+    $cg.FillPath($tb, $rp); $rp.Dispose(); $tb.Dispose(); $cg.Dispose()
+    $canvas.Save((Join-Path $RenderPreview "reminder.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+    $canvas.Dispose(); $nb.Dispose()
     $Script:IsRunning = $false; $Script:TaskId = ""; $Script:ClockState = ""; $Script:ClockUsed = $false
     # the quick-control pill (comment, eye) in every shape, mode and a few themes
     $keep = @{}; foreach ($k in $Script:Themes["Graphite"].Keys) { $keep[$k] = $Script:Cfg[$k] }

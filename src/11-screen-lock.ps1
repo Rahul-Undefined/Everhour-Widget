@@ -4,7 +4,7 @@
 #  break task, so the locked time counts as break. Unlock: back to the task
 #  you were on, with its note. Clocked out, on a break already, or with no
 #  timer running, locking changes nothing. (No timecards on the account:
-#  your work hours decide instead.)
+#  your work hours decide instead.) The same for everyone: no switch.
 # ===========================================================================
 $Script:LockSeqSeen  = 0
 $Script:ScreenLocked = $false
@@ -52,44 +52,21 @@ function Find-BreakTask {
     }
 }
 
-# Work that carries on with the screen locked: a meeting, a call, training,
-# a client visit... The task name or its note says so with one of the
-# "keep working" words (whole words, any case).
-function Test-KeepsWorking([string]$text) {
-    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
-    foreach ($w in (([string]$Script:Cfg.LockKeepWords) -split ",")) {
-        $w = $w.Trim()
-        if (-not $w) { continue }
-        # plurals too: meetings, calls, demos
-        if ([regex]::IsMatch($text, '(?<![\p{L}\p{N}])' + [regex]::Escape($w) + '(?:s|es)?(?![\p{L}\p{N}])', 'IgnoreCase')) { return $true }
-    }
-    return $false
-}
-
-# A call is going on: some app (Teams, Zoom, Meet in a browser...) is using
-# the microphone right now. Windows notes it per app; "stop" 0 = still on.
-function Test-MicInUse {
-    try {
-        $root = "HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
-        if (-not (Test-Path $root)) { return $false }
-        foreach ($k in @(Get-ChildItem $root -Recurse -ErrorAction SilentlyContinue)) {
-            $v = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
-            if ($v -and $null -ne $v.LastUsedTimeStart -and $null -ne $v.LastUsedTimeStop -and
-                [long]$v.LastUsedTimeStart -gt 0 -and [long]$v.LastUsedTimeStop -eq 0) { return $true }
-        }
-    } catch { }
-    return $false
+# The only work a lock leaves alone: an internal meeting. The task's name says
+# so - "Internal meeting", "Internal team meeting", "Meeting - internal". Every
+# other meeting, call or training becomes a break like any other task.
+function Test-InternalMeeting([string]$name) {
+    $opt = [Text.RegularExpressions.RegexOptions]"IgnoreCase, CultureInvariant"
+    if ([regex]::IsMatch($name, '(?<![\p{L}\p{N}])(client|customer|vendor|external)s?(?![\p{L}\p{N}])', $opt)) { return $false }
+    return [regex]::IsMatch($name, '(?<![\p{L}\p{N}])(internal((([^\p{L}\p{N}]+[\p{L}\p{N}]+){0,2}[^\p{L}\p{N}]+)|)meetings?(?![\p{L}\p{N}])|meetings?[^\p{L}\p{N}]+internal[^\p{L}\p{N}]*$)', $opt)
 }
 
 # Does locking the screen now mean a break?
 function Test-LockBreaks {
-    if (-not $Script:Cfg.BreakOnLock -or -not $Script:IsRunning -or $Script:LastError -eq "AUTH") { return $false }
+    if (-not $Script:IsRunning -or $Script:LastError -eq "AUTH") { return $false }
     if ($Script:TaskId -eq "none" -or (Test-IsBreak $Script:TaskName)) { return $false }
     if (-not (Test-OnTheClock)) { return $false }
-    if ((Test-KeepsWorking $Script:TaskName) -or (Test-KeepsWorking ([string]$Script:TimerComment))) {
-        Write-Log "Screen locked: timer left running (meeting / offline work)"; return $false
-    }
-    if (Test-MicInUse) { Write-Log "Screen locked: kept on the task (a call is using the microphone)"; return $false }
+    if (Test-InternalMeeting $Script:TaskName) { Write-Log "Screen locked: timer left running (internal meeting)"; return $false }
     return $true
 }
 

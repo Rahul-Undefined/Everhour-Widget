@@ -45,7 +45,13 @@ The list on the widget has two groups, **Today** and **This week** — click a h
 
 If you use Everhour timecards, the widget clocks you in and out: the **Clock in / Clock out** button sits next to *Stop* (a gear takes Settings' place), and it's in the right-click menu too. Clocking out stops a running timer first. While you're clocked out the widget rests — no red, no "off for" counter — and once you clock in, the time off counts from that moment. Clock in from the Everhour website or app and the widget follows within about 15 seconds. Turn it off in Settings → Widget → *Clock in / clock out*.
 
-**Screen lock = break.** Lock the screen (Win+L, or Windows locking it) while you're clocked in and working, and the timer switches to your break task with the note *Screen inactive* — so exactly the locked time counts as break. Unlock and your task starts again, with its note. Clocked out, already on a break or no timer running: locking changes nothing. Meetings and other work that carries on with the laptop locked or shut stay on their task: anything whose name or note has *meeting, call, sync, standup, interview, training, workshop, webinar, presentation, demo, 1:1, client visit, site visit, offline* (edit the list in Settings → Breaks), and anything while a call (Teams, Zoom, Meet...) is using the microphone. On accounts without timecards your work hours decide. The break task is found by its name, *Break Time*; Settings → Focus and breaks → *Break when the screen locks*.
+**Screen lock = break.** Lock the screen (Win+L, or Windows locking it) while you're clocked in and working, and the timer switches to your break task with the note *Screen inactive* — so exactly the locked time counts as break. Unlock and your task starts again, with its note. Clocked out, already on a break or no timer running: locking changes nothing. On accounts without timecards your work hours decide. It is always on: there is no switch for it.
+
+The only work a lock leaves alone is an **internal meeting**: a task with *internal meeting* in its name (*Internal team meeting* and *Meeting - internal* count too). Client meetings, calls, training and everything else become a break, also in the middle of a Teams or Zoom call. The break task is found by its name, *Break Time*.
+
+**Reminder every 5 minutes.** While no timer runs, a small window in the corner of the screen says so after five minutes, and again every five minutes, until you start a timer or clock out. It has buttons to resume your last task, choose another or clock out, and never takes the keyboard from what you're typing in. If a work day has begun and you haven't clocked in, it asks you to. After you clock out it stays quiet. This is always on too.
+
+<img src="docs/reminder.png" alt="No timer is running" width="360">
 
 <img src="docs/large-clockedout.png" alt="Clocked out" width="260">
 
@@ -111,7 +117,7 @@ Windows **Settings → Apps → Installed apps → Everhour Widget → Uninstall
 
 ### Set it up for a team
 
-Run **`Make Team Package.bat`**. A window asks once for the company's answers — work hours and days, the name of the break task, which tasks a screen lock must leave alone, break allowance, daily target and look — and writes `Share\Everhour Widget.zip`. Whoever installs from it only pastes their own API token; everything else is filled in and can still be changed in Settings. Someone who already has the widget keeps every setting they changed themselves.
+Run **`Make Team Package.bat`**. A window asks once for the company's answers — work hours and days, the name of the break task, break allowance, daily target and look — and writes `Share\Everhour Widget.zip`. Whoever installs from it only pastes their own API token; everything else is filled in and can still be changed in Settings, except what is the same for everyone: the break task's name, the break on a screen lock and the reminder. Someone who already has the widget keeps every setting they changed themselves.
 
 **`Build Share Folder.bat`** makes the same zip without company answers. Your token and settings are never included in either.
 
@@ -172,7 +178,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\EverhourWidget.ps1 -Render
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-guide.ps1
 
 # Set the version, build, fingerprint and sign; then commit and push to main
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\release.ps1 -Version 9.9 -Notes "What changed"
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\release.ps1 -Version 9.10 -Notes "What changed"
 
 # Before the push: would every widget accept the last commit? After it, with -Online: does GitHub serve it?
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-release.ps1
